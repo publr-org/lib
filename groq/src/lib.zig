@@ -99,6 +99,34 @@ pub fn run(
     };
 }
 
+test "references() matches ids stored as plain strings, never a document's own id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\[{"_id":"t1","_type":"section"},
+        \\ {"_id":"soup","_type":"dish","section":["t1"]},
+        \\ {"_id":"cake","_type":"dish","section":["t2"]}]
+    ;
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    const documents = (try value_module.from_json(arena, json)).array;
+    var memory: Memory = .{
+        .documents = documents,
+    };
+    var problem: Problem = .{};
+    const answer = try execute(arena, "*[references(\"t1\")]._id", memory.dataset(), &problem, .{
+        .strings_are_references = true,
+    });
+
+    try std.testing.expectEqual(@as(usize, 1), answer.value.array.len);
+    try std.testing.expectEqualStrings("soup", answer.value.array[0].string);
+
+    // Without the option only `{_ref}` objects point anywhere.
+    const strict = try execute(arena, "*[references(\"t1\")]._id", memory.dataset(), &problem, .{});
+
+    try std.testing.expectEqual(@as(usize, 0), strict.value.array.len);
+}
+
 test {
     _ = @import("tokens.zig");
     _ = @import("value.zig");

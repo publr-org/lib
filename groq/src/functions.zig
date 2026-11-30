@@ -496,7 +496,16 @@ fn has_reference(context: *Context, start: Value, ids: []const []const u8) Error
                     continue;
                 }
 
-                try pending.appendSlice(context.arena, object.values);
+                // A document's own id and type are what it is, never what it points at.
+                for (object.keys, object.values) |key, held| {
+                    if (!std.mem.eql(u8, key, "_id") and !std.mem.eql(u8, key, "_type")) {
+                        try pending.append(context.arena, held);
+                    }
+                }
+            },
+            // Where a reference is stored as the id alone, a matching id is one.
+            .string => |text| if (context.strings_are_references and listed(ids, text)) {
+                return true;
             },
             else => {},
         }
