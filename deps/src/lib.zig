@@ -259,6 +259,87 @@ pub const Index = struct {
         return artifacts;
     }
 
+    /// One page of `affected`: the artifacts, sorted by name, and `next`, the last of them
+    /// while more follow (the next page's `after`), else empty.
+    pub const Page = struct {
+        artifacts: []const []const u8,
+        next: []const u8,
+    };
+
+    /// `affected` a page at a time: at most `limit` of the artifacts that recorded any of
+    /// `keys` whose names sort after `after` (empty: from the first), each once, sorted by
+    /// name (bytewise), duped into `arena`. An `after` no longer recorded still pages from
+    /// where it would sort. A page costs at most `limit + 1` rows per key, whatever the
+    /// whole answer holds: one indexed range per key, never a scan.
+    pub fn affected_page(
+        index: *Index,
+        arena: std.mem.Allocator,
+        keys: []const []const u8,
+        after: []const u8,
+        limit: u32,
+    ) Error!Page {
+        if (limit == 0) return error.InvalidLimit;
+        try index.check_name(after);
+        for (keys) |key| try index.check_name(key);
+
+        // The smallest `limit + 1` names past `after`, sorted, each once: one past the page
+        // says whether more follow.
+        const held_max: usize = @as(usize, limit) + 1;
+        const held = try arena.alloc([]const u8, held_max);
+        var held_len: usize = 0;
+
+        // Each row is read here first and kept only if it falls among the smallest.
+        const scratch = try arena.alloc(u8, index.options.name_len_max + 64);
+
+        var select = try index.db.prepare(
+            "SELECT artifact FROM deps_edges WHERE key = ?1 AND artifact > ?2 " ++
+                "AND (?3 IS NULL OR artifact < ?3) ORDER BY artifact LIMIT ?4",
+        );
+        defer select.finalize();
+
+        for (keys) |key| {
+            select.reset();
+            try select.bind_text(1, key);
+            try select.bind_text(2, after);
+            if (held_len == held_max) {
+                try select.bind_text(3, held[held_len - 1]);
+            } else {
+                try select.bind_null(3);
+            }
+            try select.bind_int(4, @intCast(held_max));
+
+            while (try select.step()) {
+                var fixed = std.heap.FixedBufferAllocator.init(scratch);
+                const row = try select.read(struct {
+                    artifact: []const u8,
+                }, fixed.allocator());
+
+                std.debug.assert(std.mem.lessThan(u8, after, row.artifact));
+
+                // Rows come sorted: once one sorts past a full hold, so do the rest.
+                if (held_len == held_max and !std.mem.lessThan(u8, row.artifact, held[held_len - 1])) break;
+
+                const at = std.sort.lowerBound([]const u8, held[0..held_len], row.artifact, order_of);
+                if (at < held_len and std.mem.eql(u8, held[at], row.artifact)) continue;
+
+                const kept = try arena.dupe(u8, row.artifact);
+                if (held_len < held_max) held_len += 1;
+                std.mem.copyBackwards([]const u8, held[at + 1 .. held_len], held[at .. held_len - 1]);
+                held[at] = kept;
+            }
+        }
+
+        std.debug.assert(held_len <= held_max);
+
+        const more = held_len == held_max;
+        const shown = if (more) held_len - 1 else held_len;
+
+        return .{
+            .artifacts = held[0..shown],
+            .next = if (more) held[shown - 1] else "",
+        };
+    }
+
     /// Durable revision independent of the destructive artifact rebuild queue.
     pub fn revision(index: *Index) Error!u64 {
         return @intCast((try index.get_meta("revision")) orelse 0);
@@ -740,6 +821,11 @@ pub const Index = struct {
 
 fn string_less_than(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
+}
+
+/// Where `name` sorts against `item`, for a binary search of sorted names.
+fn order_of(name: []const u8, item: []const u8) std.math.Order {
+    return std.mem.order(u8, name, item);
 }
 
 test "options are validated" {

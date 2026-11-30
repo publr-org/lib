@@ -48,6 +48,27 @@ test "6.3 lookup is indexed, never a scan" {
     try std.testing.expect(used_index);
 }
 
+test "6.3a a page of lookup reads one key's range in order, never a scan or a sort" {
+    var world: helper.World = undefined;
+    try world.open(.{});
+    defer world.close();
+    var explain = try world.db.prepare("EXPLAIN QUERY PLAN SELECT artifact FROM deps_edges WHERE key = ?1 AND artifact > ?2 AND (?3 IS NULL OR artifact < ?3) ORDER BY artifact LIMIT ?4");
+    defer explain.finalize();
+    var used_index = false;
+    while (try explain.step()) {
+        const row = try explain.read(struct {
+            id: i64,
+            parent: i64,
+            aux: i64,
+            detail: []const u8,
+        }, world.arena());
+        if (std.mem.indexOf(u8, row.detail, "deps_edges_by_key") != null or std.mem.indexOf(u8, row.detail, "PRIMARY KEY") != null) used_index = true;
+        try std.testing.expect(std.mem.indexOf(u8, row.detail, "SCAN deps_edges") == null);
+        try std.testing.expect(std.mem.indexOf(u8, row.detail, "TEMP B-TREE") == null);
+    }
+    try std.testing.expect(used_index);
+}
+
 test "6.4 replace is indexed" {
     var world: helper.World = undefined;
     try world.open(.{});

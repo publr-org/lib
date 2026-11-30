@@ -109,3 +109,70 @@ test "1.x an artifact's own keys: affected the other way round" {
     try std.testing.expectEqual(@as(usize, 1), (try world.index.keys_of(world.arena(), "/posts/hello")).len);
     try std.testing.expectEqual(@as(usize, 0), (try world.index.keys_of(world.arena(), "/nowhere")).len);
 }
+
+/// Every page of `affected_page`, joined: what one `affected` answers.
+fn all_pages(world: *helper.World, keys: []const []const u8, limit: u32) ![]const []const u8 {
+    var joined: std.ArrayList([]const u8) = .empty;
+    var after: []const u8 = "";
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        try std.testing.expect(pages < 1_000);
+        const page = try world.index.affected_page(world.arena(), keys, after, limit);
+        try std.testing.expect(page.artifacts.len <= limit);
+        try joined.appendSlice(world.arena(), page.artifacts);
+        if (page.next.len == 0) break;
+        try std.testing.expectEqual(@as(usize, limit), page.artifacts.len);
+        try std.testing.expectEqualStrings(page.artifacts[page.artifacts.len - 1], page.next);
+        after = page.next;
+    }
+    return joined.items;
+}
+
+test "1.10 pages join to the whole answer, each once, sorted" {
+    var world: helper.World = undefined;
+    try world.open(.{});
+    defer world.close();
+    var buffer: [64]u8 = undefined;
+    // Three keys whose dependents interleave and overlap.
+    for (0..97) |i| {
+        const name = try std.fmt.bufPrint(&buffer, "/p{d}", .{i});
+        if (i % 2 == 0) try world.index.record(name, &.{"entry:1"});
+        if (i % 3 == 0) try world.index.record(name, &.{ "entry:1", "entry:2" });
+        if (i % 5 == 0) try world.index.record(name, &.{"type:post"});
+    }
+    try world.index.record("/other", &.{"entry:9"});
+
+    const keys: []const []const u8 = &.{ "entry:1", "entry:2", "type:post", "entry:404" };
+    const whole = try world.index.affected(world.arena(), keys);
+    for ([_]u32{ 1, 2, 7, 10, 1_000 }) |limit| {
+        const joined = try all_pages(&world, keys, limit);
+        try std.testing.expectEqual(whole.len, joined.len);
+        for (whole, joined) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "1.11 a page past a name no longer recorded starts where it would sort" {
+    var world: helper.World = undefined;
+    try world.open(.{});
+    defer world.close();
+    for ([_][]const u8{ "/a", "/b", "/c", "/d" }) |name| try world.index.record(name, &.{"entry:1"});
+
+    const first = try world.index.affected_page(world.arena(), &.{"entry:1"}, "", 2);
+    try std.testing.expectEqualStrings("/b", first.next);
+    try world.index.forget("/b");
+
+    const second = try world.index.affected_page(world.arena(), &.{"entry:1"}, first.next, 2);
+    try std.testing.expectEqual(@as(usize, 2), second.artifacts.len);
+    try std.testing.expectEqualStrings("/c", second.artifacts[0]);
+    try std.testing.expectEqualStrings("/d", second.artifacts[1]);
+    try std.testing.expectEqual(@as(usize, 0), second.next.len);
+
+    // An exact last page says none follow; a page past the end is empty.
+    const exact = try world.index.affected_page(world.arena(), &.{"entry:1"}, "/a", 2);
+    try std.testing.expectEqual(@as(usize, 0), exact.next.len);
+    const past = try world.index.affected_page(world.arena(), &.{"entry:1"}, "/d", 2);
+    try std.testing.expectEqual(@as(usize, 0), past.artifacts.len);
+    try std.testing.expectEqual(@as(usize, 0), past.next.len);
+
+    try std.testing.expectError(error.InvalidLimit, world.index.affected_page(world.arena(), &.{"entry:1"}, "", 0));
+}

@@ -44,6 +44,8 @@ reference read the referenced entry, so it is recorded flat.
 | 1.7 | type key covers open result sets | `/posts`→{type:post}, `/posts/hello`→{entry:7} | `affected({type:post})` | = {/posts}; `/posts/hello` is not a candidate |
 | 1.8 | tag key is just a key | `/a`→{tag:nav} | `affected({tag:nav})` | = {/a} |
 | 1.9 | order is stable | `/b`, `/a`, `/c` recorded in that order, all →{entry:1} | `affected({entry:1})` | returned sorted by artifact name — a plan is reproducible |
+| 1.10 | pages join to the whole answer | 97 artifacts over three overlapping keys, one unrelated | `affected_page` from `""`, following `next`, at limits 1, 2, 7, 10, 1000 | the pages joined = `affected(keys)`: each once, sorted; every page but the last is full and its `next` is its last name |
+| 1.11 | paging past a forgotten name | `/a`..`/d` →{entry:1}; first page of 2 (`next` = `/b`), then `/b` forgotten | the page after `/b` | = {/c, /d}, `next` empty; a page past the end is empty; limit 0 is `InvalidLimit` |
 
 **Caller-side rules the demo pins** (the library only matches keys; these are
 about which keys the CMS produces, tested end-to-end in §7):
@@ -143,6 +145,7 @@ and CDN caches stay warm.
 | 6.1 | schema is created on open, idempotently | fresh database | `open` twice | no error; tables `deps_edges`, `deps_artifacts`, `deps_pending` exist once |
 | 6.2 | opens inside the caller's database | a database with the caller's own tables | `open` | the caller's tables are untouched; ours use a `deps_` prefix |
 | 6.3 | lookup is indexed | 100k edges across 10k artifacts | `EXPLAIN QUERY PLAN` of the `affected` statement | uses the index on `key` — no `SCAN` of edges |
+| 6.3a | a page of lookup is indexed and ordered | — | `EXPLAIN QUERY PLAN` of the `affected_page` statement | one key's range of the key index, no `SCAN` of edges, no temporary sort |
 | 6.4 | replace is indexed | same | plan of the delete in `record` | uses the index on `artifact` |
 | 6.5 | key and artifact length limits | — | a key of 1025 bytes | `error.NameTooLong` (limit 1024, configurable); nothing written |
 | 6.6 | names are bytes, compared exactly | `record("/A", …)`, `record("/a", …)` | `affected` | two distinct artifacts; no case folding, no normalisation |
