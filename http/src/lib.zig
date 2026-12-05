@@ -116,6 +116,8 @@ pub const arena_used = @import("arena_trace.zig").used_of;
 /// A urlencoded form body decoded into pairs read by name; also the query-string
 /// and percent decoders.
 pub const Form = @import("form.zig").Form;
+/// A `multipart/form-data` body read as it arrives: a form with files.
+pub const Multipart = @import("multipart.zig").Multipart;
 
 /// The extensions, for the comptime set passed to `Server`:
 /// `http.Server(.{ .websocket = http.extensions.websocket })`. Each entry is
@@ -162,4 +164,5 @@ test {
     _ = @import("process.zig");
     _ = @import("static.zig");
     _ = @import("form.zig");
+    _ = @import("multipart.zig");
 }
