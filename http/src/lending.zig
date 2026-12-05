@@ -128,6 +128,25 @@ pub fn grow_to_body(server: *Engine, slot: *Slot) bool {
     return true;
 }
 
+/// A response buffer, if one is free now; false leaves the slot as it was, not waiting.
+pub fn try_response(server: *Engine, slot: *Slot) bool {
+    std.debug.assert(slot.state == .reading);
+    std.debug.assert(slot.write_pos <= slot.write_len);
+
+    if (slot.waiting != .none) {
+        return false;
+    }
+
+    give_write(server, slot);
+
+    const buffer = server.responses.take() orelse return false;
+
+    slot.write_buffer = buffer;
+    slot.write_held = .response;
+
+    return true;
+}
+
 /// A response buffer for the request about to be answered; false when none is free, and the
 /// slot waits for one.
 pub fn ensure_response(server: *Engine, slot: *Slot) bool {

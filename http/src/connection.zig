@@ -279,6 +279,16 @@ pub fn respond_error(server: *Engine, slot: *Slot, status: Status) void {
     std.debug.assert(status_module.is_error(status));
     std.debug.assert(slot.state == .reading);
 
+    // A head over the limits may be answered by the app in its place: a head grown by what
+    // the client keeps (cookies) can then be shrunk instead of refused for good.
+    if (status == .header_fields_too_large) {
+        if (server.head_too_large) |answer| {
+            if (answer(server, slot)) {
+                return;
+            }
+        }
+    }
+
     var arena_state = std.heap.FixedBufferAllocator.init(server.arena_buffer);
     var response = response_module.init(arena_state.allocator());
 

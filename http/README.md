@@ -128,6 +128,11 @@ An access log is one option: `.on_response = &log` (on `cli.serve`'s config, or
 and the final response — the 500 a failing handler became included — and writes
 whatever line the app wants. Handlers never know it is there.
 
+A request whose head is over the limits gets 431, unless `app.on_head_too_large` answers it:
+given the head as far as it was read, it writes a whole response of its own (any number of
+headers) or declines. It is for what a client grows on its own and the app can shrink, such
+as a `Cookie` header full of cookies the app can expire; the connection closes after it.
+
 Serving files from your own app is one wildcard route calling `http.static.serve_file`
 — the same code the standalone binary is built from (see `src/static.zig` for the
 contract: safe path resolution, MIME by extension, files capped by the response size).

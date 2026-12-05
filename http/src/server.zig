@@ -24,6 +24,7 @@
 const std = @import("std");
 const engine_module = @import("engine.zig");
 const connection = @import("connection.zig");
+const lending = @import("lending.zig");
 const arena_trace = @import("arena_trace.zig");
 const router_module = @import("http/router.zig");
 const request_module = @import("http/request.zig");
@@ -154,7 +155,16 @@ pub fn Server(comptime extension_modules: anytype) type {
         /// beside the server call on its own port (`/_publr/`), never the public site.
         path_base_exempt: []const u8 = "",
 
+        /// Answers, in place of the 431, a request whose head is over the limits: given the
+        /// head as far as it was read (it may be cut short, and stop mid-header), it writes a
+        /// whole response to `out` (status line, headers, blank line, body; as many headers as
+        /// it needs) and returns true, or returns false and the 431 goes out. The connection
+        /// closes after either. For what a client grows on its own and the app can shrink: a
+        /// `Cookie` header full of cookies the app may expire. Null always answers 431.
+        on_head_too_large: ?OnHeadTooLarge = null,
+
         pub const OnResponse = *const fn (req: *const router_module.Request, res: *const Response) void;
+        pub const OnHeadTooLarge = *const fn (head: []const u8, out: *std.Io.Writer, ctx: *Context) bool;
 
         /// Binds, listens, and preallocates everything the app will ever use,
         /// including the state of every extension in the comptime set. Nothing
@@ -180,6 +190,7 @@ pub fn Server(comptime extension_modules: anytype) type {
             };
 
             app.engine.stream_hooks = &stream_hooks;
+            app.engine.head_too_large = &head_too_large;
 
             inline for (mod_names, 0..) |name, index| {
                 @field(app.extension_states, name) =
@@ -358,6 +369,35 @@ pub fn Server(comptime extension_modules: anytype) type {
                 response.body = "";
                 response.status = .internal_server_error;
             };
+        }
+
+        /// The engine's answer to a head over the limits: the app's `on_head_too_large`, given a
+        /// response buffer if one is free now; never waits for one.
+        fn head_too_large(engine: *Engine, slot: *engine_module.Slot) bool {
+            std.debug.assert(slot.state == .reading);
+            std.debug.assert(slot.read_len <= slot.read_buffer.len);
+
+            const app: *App = @fieldParentPtr("engine", engine);
+            const answer = app.on_head_too_large orelse return false;
+
+            if (!lending.try_response(engine, slot)) {
+                return false;
+            }
+
+            var arena_state = std.heap.FixedBufferAllocator.init(engine.arena_buffer);
+            var ctx = context_for(engine, slot, arena_state.allocator());
+            var writer: std.Io.Writer = .fixed(slot.write_buffer);
+
+            if (!answer(slot.read_buffer[0..slot.read_len], &writer, &ctx)) {
+                lending.give_write(engine, slot);
+                return false;
+            }
+
+            const len: u32 = @intCast(writer.buffered().len);
+
+            connection.start_writing(engine, slot, len, false, slot.read_len);
+
+            return true;
         }
 
         const stream_hooks: engine_module.StreamHooks = .{
@@ -1075,6 +1115,74 @@ test "a declared body larger than the read buffer is refused with 413" {
     const output = client.response[0..client.response_len];
     try std.testing.expect(std.mem.startsWith(u8, output, "HTTP/1.1 413"));
     try std.testing.expectEqual(@as(u32, 0), app.engine.active());
+}
+
+/// A test's answer to a head over the limits: sent back where it came from, when the head
+/// has a cookie to give up.
+fn shrink_cookies(head: []const u8, out: *std.Io.Writer, ctx: *TestApp.Context) bool {
+    std.debug.assert(head.len > 0);
+    std.debug.assert(ctx.user_data == null);
+
+    if (std.mem.indexOf(u8, head, "\r\nCookie: big=") == null) {
+        return false;
+    }
+
+    out.writeAll("HTTP/1.1 307 Temporary Redirect\r\nSet-Cookie: big=; Max-Age=0\r\n" ++
+        "Location: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch return false;
+
+    return true;
+}
+
+fn oversized_cookie(buffer: []u8) []const u8 {
+    std.debug.assert(buffer.len > request_module.header_value_len_max + 64);
+
+    const head = "GET /x HTTP/1.1\r\nHost: h\r\nCookie: big=";
+    const value_len = request_module.header_value_len_max + 1;
+
+    @memcpy(buffer[0..head.len], head);
+    @memset(buffer[head.len..][0..value_len], 'a');
+    @memcpy(buffer[head.len + value_len ..][0..4], "\r\n\r\n");
+
+    return buffer[0 .. head.len + value_len + 4];
+}
+
+test "a head over the limits is the app's to answer, else 431" {
+    var buffer: [request_module.header_value_len_max + 128]u8 = undefined;
+    const request = oversized_cookie(&buffer);
+
+    var plain = try test_app(2);
+    defer plain.deinit();
+
+    var refused: harness.Client = .{
+        .port = try plain.engine.bound_port(),
+        .request = request,
+    };
+    const first = try std.Thread.spawn(.{}, harness.Client.run, .{&refused});
+    try harness.serve_until(&plain, 50);
+    first.join();
+
+    const refusal = refused.response[0..refused.response_len];
+
+    try std.testing.expect(std.mem.startsWith(u8, refusal, "HTTP/1.1 431"));
+
+    var hooked = try test_app(2);
+    defer hooked.deinit();
+    hooked.on_head_too_large = &shrink_cookies;
+
+    var answered: harness.Client = .{
+        .port = try hooked.engine.bound_port(),
+        .request = request,
+    };
+    const second = try std.Thread.spawn(.{}, harness.Client.run, .{&answered});
+    try harness.serve_until(&hooked, 50);
+    second.join();
+
+    const output = answered.response[0..answered.response_len];
+
+    try std.testing.expect(std.mem.startsWith(u8, output, "HTTP/1.1 307"));
+    try std.testing.expect(std.mem.indexOf(u8, output, "Set-Cookie: big=; Max-Age=0\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Location: /again\r\n") != null);
+    try std.testing.expectEqual(@as(u32, 0), hooked.engine.active());
 }
 
 test "an idle connection is closed once the idle timeout expires" {

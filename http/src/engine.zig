@@ -378,6 +378,11 @@ pub const StreamHooks = struct {
 
 pub const HeadAnswer = enum { none, streaming, answered };
 
+/// The app layer's answer to a request whose head is over the limits (431): given the slot,
+/// whose read buffer holds the head as far as it was read, it starts writing a response of
+/// its own and returns true, or returns false and the 431 goes out.
+pub const HeadTooLarge = *const fn (server: *Engine, slot: *Slot) bool;
+
 /// Most extensions one server can register.
 const extensions_max: u32 = 8;
 
@@ -480,6 +485,8 @@ pub const Engine = struct {
     on_request: OnRequest,
     /// The app layer's streamed routes, set by server.zig after init.
     stream_hooks: ?*const StreamHooks = null,
+    /// The app layer's answer to a head over the limits, set by server.zig after init.
+    head_too_large: ?HeadTooLarge = null,
     /// The extensions registered at init, in declaration order, with their state.
     registered: [extensions_max]Registered = undefined,
     /// How many of `registered` are live.
