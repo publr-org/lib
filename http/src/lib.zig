@@ -79,6 +79,7 @@ const impl_request = @import("http/request.zig");
 const impl_response = @import("http/response.zig");
 const impl_status = @import("http/status.zig");
 const impl_websocket = @import("extensions/websocket.zig");
+const impl_events = @import("extensions/events.zig");
 
 /// Generates the app type for a comptime extension set; see the module doc.
 pub const Server = impl_server.Server;
@@ -145,10 +146,21 @@ pub const extensions = struct {
         pub const OnMessage = impl_websocket.OnMessage;
         pub const OnClose = impl_websocket.OnClose;
     };
+    /// Server-sent events: an ordinary route whose handler calls
+    /// `ctx.extensions.events.open` answers `text/event-stream` and keeps the connection;
+    /// the `Stream` it gives back sends events later, from any handler, and closes it.
+    pub const events = struct {
+        pub const State = impl_events.State;
+        pub const Stream = impl_events.Stream;
+        pub const Handlers = impl_events.Handlers;
+        pub const SendError = impl_events.SendError;
+        pub const OnClose = impl_events.OnClose;
+    };
 };
 
 test {
     _ = @import("server.zig");
+    _ = @import("extensions/events.zig");
     _ = @import("engine.zig");
     _ = @import("connection.zig");
     _ = @import("pool.zig");

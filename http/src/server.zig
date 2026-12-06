@@ -30,6 +30,7 @@ const router_module = @import("http/router.zig");
 const request_module = @import("http/request.zig");
 const response_module = @import("http/response.zig");
 const websocket_module = @import("extensions/websocket.zig");
+const events_module = @import("extensions/events.zig");
 
 /// The runtime engine type; extension hook signatures are written against it.
 pub const Engine = engine_module.Engine;
@@ -42,6 +43,10 @@ const registry = .{
     .{
         .State = websocket_module.State,
         .vtable = &websocket_module.extension,
+    },
+    .{
+        .State = events_module.State,
+        .vtable = &events_module.extension,
     },
 };
 
