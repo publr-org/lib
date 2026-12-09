@@ -113,6 +113,26 @@ pub fn Server(comptime extension_modules: anytype) type {
             /// This connection's slot. Only an extension taking over the connection
             /// reads it; a handler has nothing to do with it.
             slot: *engine_module.Slot,
+
+            /// Asks for the request's whole body when the middleware runs before it is
+            /// read, as it does while a streamed route opens. True when that is so: the
+            /// stream is dropped, and once the body is in the request runs through the
+            /// middleware and the routes again, as any request. The middleware returns
+            /// at once. False when the body is already here.
+            ///
+            /// ```zig
+            /// if (ctx.whole_body()) return;
+            /// try forward(req.body);
+            /// ```
+            pub fn whole_body(ctx: *Context) bool {
+                if (!ctx.slot.stream_opening) {
+                    return false;
+                }
+
+                ctx.slot.whole_body = true;
+
+                return true;
+            }
         };
 
         /// This app's route table type, generic over its `Context`; the value
@@ -316,7 +336,14 @@ pub fn Server(comptime extension_modules: anytype) type {
                 return;
             }
 
-            const state = open_stream(app, stream, req, response, ctx) orelse return;
+            const state = open_stream(app, stream, req, response, ctx) orelse {
+                if (wants_whole_body(ctx.slot)) {
+                    response.* = response_module.init(ctx.arena);
+                    dispatch_into(app, req, response, ctx);
+                }
+
+                return;
+            };
 
             stream.write(state, req.body) catch {
                 stream.abort(state);
@@ -339,6 +366,9 @@ pub fn Server(comptime extension_modules: anytype) type {
         ) ?*anyopaque {
             ctx.slot.stream = stream;
             ctx.slot.stream_state = null;
+            ctx.slot.stream_opening = true;
+            ctx.slot.whole_body = false;
+            defer ctx.slot.stream_opening = false;
 
             var stripped: request_module.Request = req.inner.*;
             _ = within_base(app.path_base, req, &stripped);
@@ -359,7 +389,21 @@ pub fn Server(comptime extension_modules: anytype) type {
                 server_error(response, ctx);
             };
 
+            if (ctx.slot.whole_body) {
+                std.debug.assert(ctx.slot.stream_state == null);
+            }
+
             return ctx.slot.stream_state;
+        }
+
+        /// Whether a middleware asked for the body whole while the stream opened; the
+        /// ask is taken, so it never outlives this request.
+        fn wants_whole_body(slot: *engine_module.Slot) bool {
+            const wanted = slot.whole_body;
+
+            slot.whole_body = false;
+
+            return wanted;
         }
 
         fn open_handler(req: *router_module.Request, res: *Response, ctx: *Context) anyerror!void {
@@ -454,6 +498,10 @@ pub fn Server(comptime extension_modules: anytype) type {
 
             if (open_stream(app, stream, &req, &response, &ctx) != null) {
                 return .streaming;
+            }
+
+            if (wants_whole_body(slot)) {
+                return .none;
             }
 
             if (app.on_response) |on_response| on_response(&req, &response);
@@ -1396,6 +1444,70 @@ test "an offline app streams a body in one piece" {
     try std.testing.expectEqual(Status.created, answered.status);
     try std.testing.expectEqualStrings("got 3", answered.body);
     try std.testing.expectEqual(@as(u32, 1), tally.finished);
+}
+
+/// A middleware answering `/whole/...` itself with the body it was sent, as a forward to
+/// another server does: it needs the body whole, so a stream opening there is dropped.
+fn whole_echo(req: *Request, res: *Response, ctx: *TestApp.Context, next: TestApp.Router.Next) anyerror!void {
+    if (!std.mem.startsWith(u8, req.path(), "/whole/")) {
+        return next.run(req, res, ctx);
+    }
+
+    if (ctx.whole_body()) {
+        return;
+    }
+
+    try res.text(.ok, try std.fmt.allocPrint(ctx.arena, "whole {s}", .{req.body}));
+}
+
+test "a middleware asking for the whole body gets it on a streamed route's path" {
+    var app = try test_app(4);
+    defer app.deinit();
+
+    var tally: tally_stream.Tally = .{};
+    app.user_data = &tally;
+    app.router().use(&whole_echo);
+    app.router().stream(.post, "/:any/upload", &tally_stream.handlers);
+
+    var client: harness.Client = .{
+        .port = try app.engine.bound_port(),
+        .request = "POST /whole/upload HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nlat=9" ++
+            "POST /else/upload HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+    };
+    const thread = try std.Thread.spawn(.{}, harness.Client.run, .{&client});
+    try harness.serve_until(&app, 50);
+    thread.join();
+
+    const output = client.response[0..client.response_len];
+
+    try std.testing.expect(!client.failed);
+    try std.testing.expect(std.mem.indexOf(u8, output, "whole lat=9") != null);
+    try std.testing.expect(std.mem.endsWith(u8, output, "got 3"));
+    try std.testing.expectEqual(@as(u32, 1), tally.opened);
+    try std.testing.expectEqual(@as(u32, 1), tally.finished);
+    try std.testing.expectEqual(@as(u32, 0), tally.aborted);
+}
+
+test "an offline app gives the whole body to a middleware that asks for it" {
+    var app = TestApp.offline(.{});
+    var tally: tally_stream.Tally = .{};
+    app.user_data = &tally;
+    app.router().use(&whole_echo);
+    app.router().stream(.post, "/:any/upload", &tally_stream.handlers);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const head = try request_module.parse("POST /whole/upload HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n");
+    var request: Request = .{
+        .inner = &head.complete,
+        .body = "abc",
+    };
+    const answered = app.handle(arena_state.allocator(), &request);
+
+    try std.testing.expectEqual(Status.ok, answered.status);
+    try std.testing.expectEqualStrings("whole abc", answered.body);
+    try std.testing.expectEqual(@as(u32, 0), tally.opened);
 }
 
 /// `text` written `count` times over.

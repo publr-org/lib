@@ -360,6 +360,11 @@ pub const Slot = struct {
     /// While `.streaming`: the app layer's route and the stream's own state.
     stream: ?*const anyopaque = null,
     stream_state: ?*anyopaque = null,
+    /// While a streamed route opens: the middleware runs before the body is read.
+    stream_opening: bool = false,
+    /// Set by a middleware while a stream opens (`Context.whole_body`): the stream is
+    /// dropped, and the request is read whole and routed as any other.
+    whole_body: bool = false,
 };
 
 /// What the app layer does with a request whose head is in, before its body: a streamed
