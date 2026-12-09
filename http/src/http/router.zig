@@ -37,7 +37,7 @@ pub const Response = response_module.Response;
 
 /// Most routes one router can hold; sizes the route table embedded in `Router`.
 /// Registering past it is a programmer error caught by assertion.
-pub const routes_max: u32 = 512;
+pub const routes_max: u32 = 1024;
 /// Most middleware functions one router can hold.
 pub const middleware_max: u32 = 16;
 /// Most `:param` captures one matched route can produce; sizes `Params`. A pattern
