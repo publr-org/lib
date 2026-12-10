@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) *std.Build.Module {
             "-DSQLITE_OMIT_DEPRECATED",
             "-DSQLITE_ENABLE_MEMSYS5",
             "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_CARRAY",
             "-DSQLITE_DEFAULT_MEMSTATUS=0",
             "-DSQLITE_DQS=0",
             "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",

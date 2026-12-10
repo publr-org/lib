@@ -52,6 +52,40 @@ pub fn traversal_of(
     return traverse(context, rest, base, scope, depth);
 }
 
+/// `count(*)` or `count(*[filter])` answered by the dataset, when the filter's hints are all
+/// of it: no document is read. Null for any other argument, or a dataset that cannot tell,
+/// and the documents are read and counted.
+pub fn counted(
+    context: *Context,
+    index: Index,
+    scope: *const Scope,
+    depth: u32,
+) Error!?Value {
+    std.debug.assert(index < context.query.nodes.len);
+
+    const predicate: ?Index = switch (context.query.node(index)) {
+        .everything => null,
+        .traversal => |traversal| blk: {
+            const from_everything = context.query.node(traversal.base) == .everything;
+            const one_filter = traversal.steps.len == 1 and traversal.steps[0] == .filter;
+
+            if (!from_everything or !one_filter) {
+                return null;
+            }
+
+            break :blk traversal.steps[0].filter;
+        },
+        else => return null,
+    };
+    const given = if (predicate) |filter|
+        try hints.whole(context, filter, scope, depth) orelse return null
+    else
+        &.{};
+    const number = try context.dataset.count(context.arena, given) orelse return null;
+
+    return Value.of_number(@floatFromInt(number));
+}
+
 /// `*[predicate]`: the candidates the predicate's hints allow, each kept or not by the
 /// predicate as the dataset reads it.
 fn filtered_everything(

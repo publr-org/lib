@@ -51,6 +51,13 @@ pub const Dataset = struct {
             keep: ?Keep,
         ) Error![]const Value,
         find: *const fn (context: *anyopaque, arena: std.mem.Allocator, id: []const u8) Error!Found,
+        /// How many documents the hints allow, when they are the whole filter: null when
+        /// the dataset cannot tell without reading them, and they are read and counted.
+        count: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            hints: []const Hint,
+        ) Error!?u64 = null,
     };
 
     pub fn everything(dataset: Dataset, arena: std.mem.Allocator) Error![]const Value {
@@ -68,6 +75,16 @@ pub const Dataset = struct {
         std.debug.assert(hints.len <= 64);
 
         return dataset.vtable.candidates(dataset.context, arena, hints, keep);
+    }
+
+    /// How many documents the hints allow, the hints being the whole filter; null when
+    /// the dataset does not count without reading.
+    pub fn count(dataset: Dataset, arena: std.mem.Allocator, hints: []const Hint) Error!?u64 {
+        std.debug.assert(hints.len <= 64);
+
+        const counting = dataset.vtable.count orelse return null;
+
+        return counting(dataset.context, arena, hints);
     }
 
     pub fn find(dataset: Dataset, arena: std.mem.Allocator, id: []const u8) Error!Found {

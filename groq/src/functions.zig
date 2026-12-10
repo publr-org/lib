@@ -263,6 +263,15 @@ fn global(context: *Context, called: tree.Call, scope: *const Scope, depth: u32)
 
     const name = called.name;
 
+    // A count of `*`, or of `*[filter]` the dataset can count, reads no document.
+    if (std.mem.eql(u8, name, "count") and called.arguments.len == 1) {
+        const traversal = @import("traversal.zig");
+
+        if (try traversal.counted(context, called.arguments[0], scope, depth)) |number| {
+            return number;
+        }
+    }
+
     if (std.mem.eql(u8, name, "coalesce")) {
         for (called.arguments, 0..) |_, position| {
             const held = try argument(context, called, @intCast(position), scope, depth);

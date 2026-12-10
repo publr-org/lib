@@ -31,8 +31,12 @@ pub const State = struct {
     /// `init` from the platform CSPRNG; tokens do not survive a restart, which
     /// is what a session cookie expects anyway.
     secret: [csrf.secret_len]u8,
+    /// The dummy hash: made at `init`, or with `dummy_on_first_use` the first time a
+    /// sign-in asks for it (`dummy_hash`), so a process that signs nobody in never spends a
+    /// hash on it.
     dummy_hash_buffer: [password.hash_len_max]u8,
     dummy_hash_len: u32,
+    io: std.Io,
 
     /// What the session cookie is called, before any prefix: every Publr app
     /// speaks the same name.
@@ -63,11 +67,15 @@ pub const State = struct {
     pub const Options = struct {
         /// The argon2 cost; `password.params_test` for a test suite.
         params: password.Params = password.params_default,
+        /// Hash the dummy password when a sign-in first asks for it, not at `init`. The
+        /// caller then asks for it on every sign-in before looking the account up, so the
+        /// first one costs the same whether the account exists or not.
+        dummy_on_first_use: bool = false,
     };
 
     /// Allocates the scratch buffer for `options.params`, draws the secret, and
-    /// hashes a random dummy password. Fails when the allocation fails or the
-    /// platform cannot provide secure entropy.
+    /// hashes a random dummy password (unless `dummy_on_first_use`). Fails when the
+    /// allocation fails or the platform cannot provide secure entropy.
     pub fn init(state: *State, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
         std.debug.assert(options.params.p == 1);
         std.debug.assert(options.params.m >= 8);
@@ -87,20 +95,20 @@ pub const State = struct {
         state.throttle = .{};
         std.crypto.auth.hmac.sha2.HmacSha256.create(&state.throttle.secret, "throttle", &state.secret);
 
-        var dummy_password: [32]u8 = undefined;
-        io.random(&dummy_password);
-        const dummy_hex = std.fmt.bytesToHex(dummy_password, .lower);
-        const encoded = try state.hash_password(&dummy_hex, io, &state.dummy_hash_buffer);
-        state.dummy_hash_len = @intCast(encoded.len);
-        state.release_scratch();
+        state.io = io;
+        state.dummy_hash_len = 0;
 
-        std.debug.assert(state.dummy_hash_len > 0);
+        if (!options.dummy_on_first_use) {
+            _ = state.dummy_hash();
+        }
+
+        std.debug.assert(state.scratch_buffer.len > 0);
     }
 
     /// Frees the scratch buffer and poisons the value.
     pub fn deinit(state: *State) void {
         std.debug.assert(state.scratch_buffer.len > 0);
-        std.debug.assert(state.dummy_hash_len > 0);
+        std.debug.assert(state.dummy_hash_len <= password.hash_len_max);
 
         state.gpa.free(state.scratch_buffer);
         state.* = undefined;
@@ -182,10 +190,23 @@ pub const State = struct {
     }
 
     /// A valid hash of a password nobody knows: what to verify against when the
-    /// account does not exist.
-    pub fn dummy_hash(state: *const State) []const u8 {
-        std.debug.assert(state.dummy_hash_len > 0);
+    /// account does not exist. Made at `init`, or on the first call with
+    /// `dummy_on_first_use`.
+    pub fn dummy_hash(state: *State) []const u8 {
         std.debug.assert(state.dummy_hash_len <= password.hash_len_max);
+
+        if (state.dummy_hash_len == 0) {
+            var dummy_password: [32]u8 = undefined;
+            state.io.random(&dummy_password);
+            const dummy_hex = std.fmt.bytesToHex(dummy_password, .lower);
+            const out = &state.dummy_hash_buffer;
+            // The state's own scratch fits its own parameters: hashing cannot fail.
+            const encoded = state.hash_password(&dummy_hex, state.io, out) catch unreachable;
+
+            state.dummy_hash_len = @intCast(encoded.len);
+        }
+
+        std.debug.assert(state.dummy_hash_len > 0);
 
         return state.dummy_hash_buffer[0..state.dummy_hash_len];
     }
@@ -265,4 +286,20 @@ test "hashes keep working after the scratch's pages went back to the system" {
     try std.testing.expect(state.verify_password(encoded, "open sesame", std.testing.io));
     try std.testing.expect(!state.verify_password(encoded, "open sesame!", std.testing.io));
     try std.testing.expect(!state.verify_password(state.dummy_hash(), "open sesame", std.testing.io));
+}
+
+test "a dummy hash on first use is made when first asked for, the same every time after" {
+    var state: State = undefined;
+    try state.init(std.testing.allocator, std.testing.io, .{
+        .params = password.params_test,
+        .dummy_on_first_use = true,
+    });
+    defer state.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0), state.dummy_hash_len);
+
+    const first = state.dummy_hash();
+
+    try std.testing.expect(!state.verify_password(first, "open sesame", std.testing.io));
+    try std.testing.expectEqualStrings(first, state.dummy_hash());
 }

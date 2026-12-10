@@ -77,6 +77,7 @@ const deserialize_resizeable: c_uint = 2; // SQLITE_DESERIALIZE_RESIZEABLE
 // SQLITE_TRANSIENT, as *anyopaque (ABI-identical to the destructor fn pointer)
 // because Zig refuses `@ptrFromInt` of -1 for aligned function pointers.
 const transient: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
+const carray_text: c_int = 3;
 
 extern fn sqlite3_initialize() c_int;
 extern fn sqlite3_shutdown() c_int;
@@ -163,6 +164,15 @@ extern fn sqlite3_deserialize(
     flags: c_uint,
 ) c_int;
 extern fn sqlite3_malloc64(size: u64) ?*anyopaque;
+extern fn sqlite3_carray_bind_v2(
+    stmt: ?*StmtHandle,
+    index: c_int,
+    data: ?*anyopaque,
+    count: c_int,
+    flags: c_int,
+    destroy: ?*const fn (?*anyopaque) callconv(.c) void,
+    destroy_with: ?*anyopaque,
+) c_int;
 extern fn sqlite3_free(ptr: ?*anyopaque) void;
 
 /// The complete error set of every fallible call in this library.
@@ -844,6 +854,47 @@ pub const Statement = struct {
 
         const ptr: [*]const u8 = if (value.len == 0) "" else value.ptr;
         const code = sqlite3_bind_text(stmt.handle, index, ptr, @intCast(value.len), transient);
+
+        if (code != ok) {
+            return stmt.fail(code);
+        }
+    }
+
+    /// Binds a list of texts to the first argument of `carray(?N)`, the list as it is: no
+    /// JSON array written for SQLite to read back. `x IN carray(?3)` matches any of them.
+    /// The texts are copied once, into one block SQLite frees when it is done with it.
+    pub fn bind_texts(stmt: *Statement, index: u31, values: []const []const u8) Error!void {
+        stmt.assert_parameter(index);
+        std.debug.assert(values.len <= std.math.maxInt(c_int));
+
+        var bytes: u64 = @sizeOf(usize) * @max(values.len, 1);
+
+        for (values) |value| {
+            bytes += value.len + 1;
+        }
+
+        const block: [*]u8 = @ptrCast(sqlite3_malloc64(bytes) orelse return error.OutOfMemory);
+        const pointers: [*][*:0]const u8 = @ptrCast(@alignCast(block));
+        var at: usize = @sizeOf(usize) * @max(values.len, 1);
+
+        for (values, 0..) |value, i| {
+            @memcpy(block[at..][0..value.len], value);
+            block[at + value.len] = 0;
+            pointers[i] = @ptrCast(block + at);
+            at += value.len + 1;
+        }
+
+        std.debug.assert(at == bytes);
+
+        const code = sqlite3_carray_bind_v2(
+            stmt.handle,
+            index,
+            block,
+            @intCast(values.len),
+            carray_text,
+            &sqlite3_free,
+            block,
+        );
 
         if (code != ok) {
             return stmt.fail(code);

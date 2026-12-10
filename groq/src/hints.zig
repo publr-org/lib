@@ -23,6 +23,38 @@ pub fn of(
     scope: *const Scope,
     depth: u32,
 ) evaluate_module.Error![]const Hint {
+    const read = try read_hints(context, predicate, scope, depth);
+
+    return read.hints;
+}
+
+/// The hints when they say all the filter does: every top-level `&&` clause one of them.
+/// A dataset can then answer for the filter without reading a document (`count`); null
+/// when any clause is something else.
+pub fn whole(
+    context: *Context,
+    predicate: Index,
+    scope: *const Scope,
+    depth: u32,
+) evaluate_module.Error!?[]const Hint {
+    const read = try read_hints(context, predicate, scope, depth);
+
+    return if (read.whole) read.hints else null;
+}
+
+const Read = struct {
+    hints: []const Hint,
+    /// Every clause became a hint.
+    whole: bool,
+};
+
+fn read_hints(
+    context: *Context,
+    predicate: Index,
+    scope: *const Scope,
+    depth: u32,
+) evaluate_module.Error!Read {
+    var whole_filter = true;
     var found: std.ArrayList(Hint) = .empty;
     var pending: [64]Index = undefined;
     var count: u32 = 1;
@@ -50,17 +82,25 @@ pub fn of(
                     pending[count] = binary.left;
                     pending[count + 1] = binary.right;
                     count += 2;
+                } else {
+                    whole_filter = false;
                 },
                 .equal, .in_ => if (try hint_of(context, binary, &element, depth)) |hint| {
                     try found.append(context.arena, hint);
+                } else {
+                    whole_filter = false;
                 },
-                else => {},
+                else => whole_filter = false,
             },
-            else => {},
+            else => whole_filter = false,
         }
     }
 
-    return found.items;
+    return .{
+        .hints = found.items,
+        // Clauses left unread past the most hints are not said.
+        .whole = whole_filter and count == 0,
+    };
 }
 
 fn hint_of(
