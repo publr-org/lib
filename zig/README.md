@@ -25,16 +25,16 @@ no entry point run while the module is instantiated, and compiler_rt from the to
 wasm backend cannot do yet.
 
 **Unpacked once, by content.** The folder is named for the archive
-(`zig-0.17.0-<hash>`): a binary with another toolchain never uses this one's files.
+(`zig-0.17.1-<hash>`): a binary with another toolchain never uses this one's files.
 Unpacking goes to a folder of its own and is renamed into place, so a process stopped
 halfway leaves nothing that looks finished, and two processes unpacking at once both end
 with the same folder. About 32 MB on disk; the archive in the binary is about 8 MB.
 
-**Vendored, as released.** `vendor/zig/` is Zig 0.17.0's source, the parts its own
+**Vendored, as released.** `vendor/zig/` is Zig 0.17.1's source, the parts its own
 `build.zig` needs to configure and build the compiler (`src/`, `lib/std`,
 `lib/compiler_rt`, `test/`, `doc/`), unchanged (MIT, `vendor/zig/LICENSE`), from the
 release tarball with SHA-256
-`b6c7f1728f043700d6529bac980800792f824256a9d2f1839b3d62beed0b8abd`. It is built by
+`1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24`. It is built by
 Zig's own `build.zig`, full and without LLVM (`-Dno-lib`). Its wasm-only preset
 (`-Ddev=wasm`) is under a third of the size and, since 0.17, has the `legalize` pass the
 wasm backend needs; it is not used until installed plugins are checked with it. The build

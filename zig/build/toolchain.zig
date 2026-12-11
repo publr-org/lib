@@ -67,7 +67,7 @@ fn build_archive(
         .target = target,
         .optimize = .small,
         .@"no-lib" = true,
-        .@"version-string" = @as([]const u8, "0.17.0"),
+        .@"version-string" = @as([]const u8, "0.17.1"),
     });
     const compiler = zig.artifact("zig");
 
