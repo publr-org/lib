@@ -14,6 +14,24 @@ pub const Hint = struct {
     values: []const Value,
 };
 
+/// One `order()` argument a dataset may sort by: a document's own attribute, `asc` or
+/// `desc`, by the total order (null and anything but a number or a string last).
+pub const OrderKey = struct {
+    attribute: []const u8,
+    descending: bool = false,
+};
+
+/// `*[filter] | order(keys)[start...end]`: the kept documents at those positions of the
+/// sorted ones, `end` exclusive. Without keys, of the dataset's own order.
+pub const Window = struct {
+    keys: []const OrderKey,
+    start: u64,
+    end: u64,
+    /// The hints are the whole filter (`hints.whole`): every document they allow is kept,
+    /// so a dataset may count positions without reading the documents before `start`.
+    whole: bool,
+};
+
 pub const Found = union(enum) {
     document: Value,
     /// There, but not for this caller: why, for the answer's problems.
@@ -58,7 +76,35 @@ pub const Dataset = struct {
             arena: std.mem.Allocator,
             hints: []const Hint,
         ) Error!?u64 = null,
+        /// The kept documents at positions `window.start` up to `window.end` of the hinted,
+        /// kept ones sorted by `window.keys` (ties in the dataset's order): only those read
+        /// and built, from an index, whatever the store holds. Null when the dataset cannot
+        /// read in that order, and every candidate is read and sorted.
+        window: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            hints: []const Hint,
+            keep: ?Keep,
+            window: Window,
+        ) Error!?[]const Value = null,
     };
+
+    /// The kept documents in `window` (`VTable.window`); null when the dataset does not read
+    /// in that order.
+    pub fn window(
+        dataset: Dataset,
+        arena: std.mem.Allocator,
+        hints: []const Hint,
+        keep: ?Keep,
+        asked: Window,
+    ) Error!?[]const Value {
+        std.debug.assert(hints.len <= 64);
+        std.debug.assert(asked.start <= asked.end);
+
+        const reading = dataset.vtable.window orelse return null;
+
+        return reading(dataset.context, arena, hints, keep, asked);
+    }
 
     pub fn everything(dataset: Dataset, arena: std.mem.Allocator) Error![]const Value {
         return dataset.vtable.everything(dataset.context, arena);

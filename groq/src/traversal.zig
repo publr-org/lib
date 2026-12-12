@@ -27,6 +27,10 @@ pub fn traversal_of(
     scope: *const Scope,
     depth: u32,
 ) Error!Value {
+    if (try windowed(context, base_index, steps, scope, depth)) |answer| {
+        return answer;
+    }
+
     const from_everything = context.query.node(base_index) == .everything;
     const filtered = from_everything and steps.len > 0 and steps[0] == .filter;
     const base: Value = if (filtered)
@@ -50,6 +54,170 @@ pub fn traversal_of(
     }
 
     return traverse(context, rest, base, scope, depth);
+}
+
+/// Order keys a window is asked with at most: more fall back to sorting every candidate.
+const window_keys_max: u32 = 4;
+
+/// What a window is asked of: the filter on `*`, the order, and the steps from the slice or
+/// index that cuts it.
+const Cut = struct {
+    predicate: ?Index,
+    ordered: []const Index,
+    steps: []const Step,
+};
+
+/// `*[filter] | order(keys)` then its steps, or `*[filter]` then its steps, unordered: null
+/// for any other shape.
+fn cut_of(context: *Context, base_index: Index, steps: []const Step) ?Cut {
+    std.debug.assert(base_index < context.query.nodes.len);
+
+    switch (context.query.node(base_index)) {
+        .everything => {
+            if (steps.len < 2 or steps[0] != .filter) {
+                return null;
+            }
+
+            return .{
+                .predicate = steps[0].filter,
+                .ordered = &.{},
+                .steps = steps[1..],
+            };
+        },
+        .pipe => |pipe| {
+            const arguments = pipe.call.arguments;
+            const ordered = std.mem.eql(u8, pipe.call.name, "order") and arguments.len > 0 and
+                arguments.len <= window_keys_max;
+
+            if (!ordered or steps.len == 0) {
+                return null;
+            }
+
+            const predicate: ?Index = switch (context.query.node(pipe.base)) {
+                .everything => null,
+                .traversal => |held| blk: {
+                    const one_filter = held.steps.len == 1 and held.steps[0] == .filter;
+
+                    if (context.query.node(held.base) != .everything or !one_filter) {
+                        return null;
+                    }
+
+                    break :blk held.steps[0].filter;
+                },
+                else => return null,
+            };
+
+            return .{
+                .predicate = predicate,
+                .ordered = arguments,
+                .steps = steps,
+            };
+        },
+        else => return null,
+    }
+}
+
+/// `*[filter] | order(keys)[start...end]` or `…[index]`, and the same without an order,
+/// answered from the dataset's window: only the documents at those positions are read,
+/// however many the filter matches. Null when the query has another shape (an order by
+/// anything but the document's own attributes, a position counted from the end) or the
+/// dataset cannot read in that order; the candidates are then read, sorted and sliced.
+fn windowed(
+    context: *Context,
+    base_index: Index,
+    steps: []const Step,
+    scope: *const Scope,
+    depth: u32,
+) Error!?Value {
+    std.debug.assert(depth < depth_max);
+
+    const cut = cut_of(context, base_index, steps) orelse return null;
+    var keys: [window_keys_max]dataset_module.OrderKey = undefined;
+
+    for (cut.ordered, keys[0..cut.ordered.len]) |argument, *key| {
+        const sorted_by, const descending = switch (context.query.node(argument)) {
+            .asc => |held| .{ held, false },
+            .desc => |held| .{ held, true },
+            else => .{ argument, false },
+        };
+
+        key.* = switch (context.query.node(sorted_by)) {
+            .this_attribute => |name| .{
+                .attribute = name,
+                .descending = descending,
+            },
+            else => return null,
+        };
+    }
+
+    // Positions from the start only: one counted from the end needs the count.
+    const start: u64, const end: u64 = switch (cut.steps[0]) {
+        .slice => |slice| blk: {
+            if (slice.start < 0 or slice.end < 0) {
+                return null;
+            }
+
+            const last: u64 = @intCast(slice.end);
+
+            break :blk .{ @intCast(slice.start), if (slice.exclusive) last else last + 1 };
+        },
+        .element => |index| blk: {
+            if (index < 0) {
+                return null;
+            }
+
+            break :blk .{ @intCast(index), @as(u64, @intCast(index)) + 1 };
+        },
+        else => return null,
+    };
+    const predicate = cut.predicate;
+    const given = if (predicate) |each| try hints.of(context, each, scope, depth) else &.{};
+    const whole = if (predicate) |each|
+        try hints.whole(context, each, scope, depth) != null
+    else
+        true;
+    var filter: Filter = .{
+        .context = context,
+        .predicate = predicate orelse 0,
+        .scope = scope,
+        .depth = depth,
+    };
+    const asked: dataset_module.Window = .{
+        .keys = keys[0..cut.ordered.len],
+        .start = start,
+        .end = @max(start, end),
+        .whole = whole,
+    };
+    const keep: ?dataset_module.Keep = if (predicate != null) filter.keep() else null;
+    const found = try context.dataset.window(context.arena, given, keep, asked) orelse {
+        return null;
+    };
+
+    std.debug.assert(found.len <= asked.end - asked.start);
+
+    // The window holds the positions asked for, from its own first: the step reads them
+    // from there, and the steps after it go on as they would.
+    const all = try context.arena.alloc(Step, cut.steps.len + 1);
+
+    all[0] = .array_postfix;
+    all[1] = switch (cut.steps[0]) {
+        .slice => .{
+            .slice = .{
+                .start = 0,
+                .end = @intCast(found.len),
+                .exclusive = true,
+            },
+        },
+        .element => .{
+            .element = 0,
+        },
+        else => unreachable,
+    };
+    @memcpy(all[2..], cut.steps[1..]);
+
+    return try traverse(context, all, .{
+        .array = found,
+    }, scope, depth);
 }
 
 /// `count(*)` or `count(*[filter])` answered by the dataset, when the filter's hints are all
