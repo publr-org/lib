@@ -38,6 +38,8 @@ pub const State = struct {
     dummy_hash_len: u32,
     io: std.Io,
 
+    const scratch_alignment: std.mem.Alignment = .fromByteUnits(std.heap.page_size_min);
+
     /// What the session cookie is called, before any prefix: every Publr app
     /// speaks the same name.
     pub const session_cookie = "publr_session";
@@ -83,12 +85,14 @@ pub const State = struct {
 
         state.gpa = gpa;
         state.params = options.params;
-        state.scratch_buffer = try gpa.alignedAlloc(
-            u8,
-            .fromByteUnits(std.heap.page_size_min),
-            password.scratch_bytes(options.params),
-        );
-        errdefer gpa.free(state.scratch_buffer);
+        // The raw path: `alloc` writes every page in a safe build, and none of this is needed
+        // before the first hash.
+        const scratch_bytes = password.scratch_bytes(options.params);
+        const scratch = gpa.rawAlloc(scratch_bytes, scratch_alignment, @returnAddress()) orelse
+            return error.OutOfMemory;
+
+        state.scratch_buffer = @alignCast(scratch[0..scratch_bytes]);
+        errdefer gpa.rawFree(state.scratch_buffer, scratch_alignment, @returnAddress());
 
         state.scratch = std.heap.FixedBufferAllocator.init(state.scratch_buffer);
         io.randomSecure(&state.secret) catch return error.EntropyUnavailable;
@@ -110,7 +114,7 @@ pub const State = struct {
         std.debug.assert(state.scratch_buffer.len > 0);
         std.debug.assert(state.dummy_hash_len <= password.hash_len_max);
 
-        state.gpa.free(state.scratch_buffer);
+        state.gpa.rawFree(state.scratch_buffer, scratch_alignment, @returnAddress());
         state.* = undefined;
     }
 

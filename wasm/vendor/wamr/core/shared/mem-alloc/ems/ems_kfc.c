@@ -174,7 +174,8 @@ gc_destroy_with_pool(gc_handle_t handle)
 #endif
 
     os_mutex_destroy(&heap->lock);
-    memset(heap->base_addr, 0, heap->current_size);
+    /* Publr: the pool is not cleared here either: writing it only to give it back
+       made all of it resident at every start with a plugin. */
     memset(heap, 0, sizeof(gc_heap_t));
     return ret;
 }
