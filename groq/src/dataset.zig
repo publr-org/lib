@@ -7,11 +7,28 @@ const value_module = @import("value.zig");
 
 const Value = value_module.Value;
 
-/// An attribute that must hold one of these values for a document to match, taken from a
-/// filter's top-level `&&`: `_type == "post"`, `slug == $slug`, `product == ^._id`.
+/// What an attribute must hold for a document to match, taken from a filter's top-level `&&`:
+/// one of `values` (`_type == "post"`, `slug == $slug`, `product == ^._id`), or, for any
+/// other operator, something so compared to the one value (`rating > 4`). A dataset that
+/// answers for a `whole` filter compares exactly as the query does, or says it cannot.
 pub const Hint = struct {
     attribute: []const u8,
     values: []const Value,
+    operator: Operator = .one_of,
+
+    /// For `either`: the hints of each side of an `||`, one of them holding in full.
+    alternatives: []const []const Hint = &.{},
+
+    pub const Operator = enum {
+        one_of,
+        less,
+        less_equal,
+        greater,
+        greater_equal,
+        /// `name match "ada*"`: the one value is the pattern.
+        match,
+        either,
+    };
 };
 
 /// One `order()` argument a dataset may sort by: a document's own attribute, `asc` or
@@ -19,6 +36,17 @@ pub const Hint = struct {
 pub const OrderKey = struct {
     attribute: []const u8,
     descending: bool = false,
+};
+
+/// A field an `order()` reads: the sorted document's own, or (`via`) one of the record a
+/// reference points at, the reference in a field of the sorted document or further away.
+pub const OrderedBy = struct {
+    attribute: []const u8,
+    via: Via = .none,
+    /// What is read inside it, when the order reads a part of it only (`who.name`).
+    inner: ?[]const u8 = null,
+
+    pub const Via = union(enum) { none, field: []const u8, unknown };
 };
 
 /// `*[filter] | order(keys)[start...end]`: the kept documents at those positions of the
@@ -87,6 +115,14 @@ pub const Dataset = struct {
             keep: ?Keep,
             window: Window,
         ) Error!?[]const Value = null,
+        /// Asked before documents the hints allow are put in order: fails when a field the
+        /// order reads is one this dataset never sorts by.
+        ordered: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            hints: []const Hint,
+            by: []const OrderedBy,
+        ) Error!void = null,
     };
 
     /// The kept documents in `window` (`VTable.window`); null when the dataset does not read
@@ -204,6 +240,11 @@ pub const Memory = struct {
         var best: ?[]const u32 = null;
 
         for (hints) |hint| {
+            // Buckets hold equal values only.
+            if (hint.operator != .one_of) {
+                continue;
+            }
+
             const buckets = try memory.buckets_of(arena, hint.attribute);
             var positions: std.ArrayList(u32) = .empty;
             var keyed = true;

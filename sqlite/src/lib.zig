@@ -55,6 +55,7 @@ const constraint_unique: c_int = 2067; // SQLITE_CONSTRAINT_UNIQUE
 const constraint_datatype: c_int = 3091; // SQLITE_CONSTRAINT_DATATYPE
 const misuse: c_int = 21; // SQLITE_MISUSE
 const interrupt: c_int = 9; // SQLITE_INTERRUPT
+const stmt_status_vm_step: c_int = 4; // SQLITE_STMTSTATUS_VM_STEP
 const toobig: c_int = 18; // SQLITE_TOOBIG
 const limit_length: c_int = 0; // SQLITE_LIMIT_LENGTH
 
@@ -145,6 +146,7 @@ extern fn sqlite3_column_bytes(stmt: ?*StmtHandle, column: c_int) c_int;
 extern fn sqlite3_column_int64(stmt: ?*StmtHandle, column: c_int) i64;
 extern fn sqlite3_column_double(stmt: ?*StmtHandle, column: c_int) f64;
 extern fn sqlite3_finalize(stmt: ?*StmtHandle) c_int;
+extern fn sqlite3_stmt_status(stmt: ?*StmtHandle, op: c_int, reset: c_int) c_int;
 extern fn sqlite3_changes(db: ?*DbHandle) c_int;
 extern fn sqlite3_get_autocommit(db: ?*DbHandle) c_int;
 extern fn sqlite3_memory_highwater(reset: c_int) i64;
@@ -356,6 +358,13 @@ pub const Database = struct {
     /// each `transaction` and restored by the matching commit or rollback.
     /// Owned by `Transaction`; consumers read it at most, never write it.
     transaction_depth: u32 = 0,
+    /// The work any statement may do when `limit_work` sets nothing closer
+    /// (`limit_work_standing`); null for as much as it takes.
+    work_standing: ?u32 = null,
+    /// Whether a statement was stopped by its budget since this was last
+    /// cleared: what a caller reads to say why, its own error being a
+    /// plainer one. Set by the library, cleared by whoever reads it.
+    work_stopped: bool = false,
 
     pub const Options = struct {
         /// How long a statement waits for another process's lock before
@@ -496,8 +505,8 @@ pub const Database = struct {
     /// Stops any statement on this connection after `steps` of SQLite's
     /// virtual machine instructions, with `error.Interrupted`: a budget that
     /// counts work, not time, so the same statement is stopped at the same
-    /// point every run. `null` lifts it. Set it before the statement runs,
-    /// lift it after.
+    /// point every run. `null` lifts it, back to the standing one if there
+    /// is any. Set it before the statement runs, lift it after.
     ///
     /// ```zig
     /// db.limit_work(1_000_000);
@@ -507,11 +516,29 @@ pub const Database = struct {
         std.debug.assert(steps == null or steps.? > 0);
         std.debug.assert(steps == null or steps.? <= std.math.maxInt(c_int));
 
-        if (steps) |budget| {
-            sqlite3_progress_handler(db.handle, @intCast(budget), &stop_working, null);
+        if (steps orelse db.work_standing) |budget| {
+            sqlite3_progress_handler(db.handle, @intCast(budget), &stop_working, db);
         } else {
             sqlite3_progress_handler(db.handle, 0, null, null);
         }
+    }
+
+    /// The budget of every statement `limit_work` sets no other for; answers
+    /// the one before, to put back.
+    ///
+    /// ```zig
+    /// const before = db.limit_work_standing(100_000_000);
+    /// defer _ = db.limit_work_standing(before);
+    /// ```
+    pub fn limit_work_standing(db: *Database, steps: ?u32) ?u32 {
+        std.debug.assert(steps == null or steps.? > 0);
+
+        const before = db.work_standing;
+
+        db.work_standing = steps;
+        db.limit_work(null);
+
+        return before;
     }
 
     /// Caps every string or blob a statement on this connection builds at
@@ -810,6 +837,7 @@ pub const Statement = struct {
     /// Infallible from the caller's point of view: an error at finalize time
     /// was already surfaced by the `step` that caused it.
     pub fn finalize(stmt: *Statement) void {
+        count_work(stmt.handle);
         _ = sqlite3_finalize(stmt.handle);
         stmt.* = undefined;
     }
@@ -832,6 +860,7 @@ pub const Statement = struct {
     /// Infallible: an error the previous run hit was already surfaced by the
     /// `step` or `exec` that caused it.
     pub fn reset(stmt: *Statement) void {
+        count_work(stmt.handle);
         _ = sqlite3_reset(stmt.handle);
         _ = sqlite3_clear_bindings(stmt.handle);
     }
@@ -1226,10 +1255,26 @@ test {
     _ = transaction_module;
 }
 
+/// The virtual machine instructions every finished statement took, all
+/// together, counted in test builds only: what a test reads before and after
+/// to hold a query to the same work on a small and a large database.
+pub var work_done: u64 = 0;
+
+fn count_work(stmt: ?*StmtHandle) void {
+    if (builtin.is_test) {
+        const steps = sqlite3_stmt_status(stmt, stmt_status_vm_step, 1);
+
+        std.debug.assert(steps >= 0);
+        work_done += @intCast(steps);
+    }
+}
+
 /// The progress handler `limit_work` sets: called once the budget is spent, it stops the
 /// statement.
 fn stop_working(context: ?*anyopaque) callconv(.c) c_int {
-    std.debug.assert(context == null);
+    const db: *Database = @ptrCast(@alignCast(context.?));
+
+    db.work_stopped = true;
 
     return 1;
 }

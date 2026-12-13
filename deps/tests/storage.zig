@@ -86,6 +86,32 @@ test "6.4 replace is indexed" {
     }
 }
 
+test "6.4a the queue is read by batch, never whole" {
+    var world: helper.World = undefined;
+    try world.open(.{});
+    defer world.close();
+    const reads = [_][]const u8{
+        "EXPLAIN QUERY PLAN SELECT 1 FROM deps_pending WHERE batch = 0 LIMIT 1 OFFSET ?1",
+        "EXPLAIN QUERY PLAN SELECT MIN(batch) FROM deps_pending WHERE batch > 0",
+        "EXPLAIN QUERY PLAN SELECT key FROM deps_pending WHERE batch = ?1",
+        "EXPLAIN QUERY PLAN UPDATE deps_pending SET batch = ?1 WHERE batch = 0",
+        "EXPLAIN QUERY PLAN DELETE FROM deps_pending WHERE batch = ?1",
+    };
+    for (reads) |sql| {
+        var explain = try world.db.prepare_dynamic(sql);
+        defer explain.finalize();
+        while (try explain.step()) {
+            const row = try explain.read(struct {
+                id: i64,
+                parent: i64,
+                aux: i64,
+                detail: []const u8,
+            }, world.arena());
+            try std.testing.expect(std.mem.indexOf(u8, row.detail, "SCAN deps_pending") == null);
+        }
+    }
+}
+
 test "6.5 key and artifact length limits" {
     var world: helper.World = undefined;
     try world.open(.{});

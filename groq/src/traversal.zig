@@ -9,6 +9,7 @@ const value_module = @import("value.zig");
 const evaluate_module = @import("evaluate.zig");
 const hints = @import("hints.zig");
 const dataset_module = @import("dataset.zig");
+const ordering = @import("ordering.zig");
 
 const Index = tree.Index;
 const Step = tree.Step;
@@ -74,7 +75,15 @@ fn cut_of(context: *Context, base_index: Index, steps: []const Step) ?Cut {
 
     switch (context.query.node(base_index)) {
         .everything => {
-            if (steps.len < 2 or steps[0] != .filter) {
+            if (steps.len > 0 and steps[0] != .filter) {
+                return .{
+                    .predicate = null,
+                    .ordered = &.{},
+                    .steps = steps,
+                };
+            }
+
+            if (steps.len < 2) {
                 return null;
             }
 
@@ -170,6 +179,13 @@ fn windowed(
         },
         else => return null,
     };
+
+    if (cut.ordered.len > 0) {
+        const sorted = context.query.node(base_index).pipe;
+
+        try ordering.check(context, sorted.base, cut.ordered, scope, depth);
+    }
+
     const predicate = cut.predicate;
     const given = if (predicate) |each| try hints.of(context, each, scope, depth) else &.{};
     const whole = if (predicate) |each|

@@ -8,6 +8,7 @@ const value_module = @import("value.zig");
 const operators = @import("operators.zig");
 const functions = @import("functions.zig");
 const pipes = @import("pipes.zig");
+const ordering = @import("ordering.zig");
 const text_match = @import("text_match.zig");
 const dataset_module = @import("dataset.zig");
 const traversal = @import("traversal.zig");
@@ -403,6 +404,10 @@ fn pipe_of(
     scope: *const Scope,
     depth: u32,
 ) Error!Value {
+    if (std.mem.eql(u8, call.name, "order")) {
+        try ordering.check(context, base_index, call.arguments, scope, depth);
+    }
+
     const base = try evaluate(context, base_index, scope, depth);
 
     if (base != .array) {

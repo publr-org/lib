@@ -31,6 +31,7 @@ pub const Hint = dataset_module.Hint;
 pub const Keep = dataset_module.Keep;
 pub const Found = dataset_module.Found;
 pub const OrderKey = dataset_module.OrderKey;
+pub const OrderedBy = dataset_module.OrderedBy;
 pub const Window = dataset_module.Window;
 pub const Problem = syntax.Problem;
 pub const tree = @import("tree.zig");

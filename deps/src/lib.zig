@@ -117,6 +117,7 @@ const schema =
     \\    key TEXT PRIMARY KEY,
     \\    batch INTEGER NOT NULL DEFAULT 0
     \\) WITHOUT ROWID;
+    \\CREATE INDEX IF NOT EXISTS deps_pending_by_batch ON deps_pending (batch);
     \\CREATE INDEX IF NOT EXISTS deps_changes_by_key ON deps_changes (key, revision);
     \\CREATE TABLE IF NOT EXISTS deps_values (
     \\    value TEXT PRIMARY KEY,
@@ -646,7 +647,7 @@ pub const Index = struct {
 
         try index.append(key_log, keys);
         try index.put_meta("last_change_ms", now_ms);
-        if (try index.collecting_count() >= index.options.queue_cap) {
+        if (try index.collecting(index.options.queue_cap)) {
             _ = try index.seal();
         }
 
@@ -657,7 +658,7 @@ pub const Index = struct {
     /// collecting queue is non-empty and has been quiet for `quiet_ms`.
     pub fn due(index: *Index, now_ms: i64) Error!bool {
         if (try index.oldest_sealed() != null) return true;
-        if (try index.collecting_count() == 0) return false;
+        if (!try index.collecting(1)) return false;
         const last = (try index.get_meta("last_change_ms")) orelse return false;
         return now_ms - last >= index.options.quiet_ms;
     }
@@ -671,7 +672,7 @@ pub const Index = struct {
         defer transaction.rollback();
 
         var number = try index.oldest_sealed();
-        if (number == null and try index.collecting_count() > 0) {
+        if (number == null and try index.collecting(1)) {
             const last = (try index.get_meta("last_change_ms")) orelse 0;
             if (now_ms - last >= index.options.quiet_ms) number = try index.seal();
         }
@@ -757,11 +758,15 @@ pub const Index = struct {
 
     // ---- plumbing ------------------------------------------------------------
 
-    fn collecting_count(index: *Index) Error!u32 {
-        var count = try index.db.prepare("SELECT COUNT(*) FROM deps_pending WHERE batch = 0");
-        defer count.finalize();
-        _ = try count.step();
-        return @intCast(count.read_int());
+    /// Whether the collecting queue holds `keys` keys or more. Read from the
+    /// batch index up to the last of them, so it costs at most the cap however
+    /// many sealed batches wait.
+    fn collecting(index: *Index, keys: u32) Error!bool {
+        std.debug.assert(keys > 0);
+        var select = try index.db.prepare("SELECT 1 FROM deps_pending WHERE batch = 0 LIMIT 1 OFFSET ?1");
+        defer select.finalize();
+        try select.bind_int(1, keys - 1);
+        return try select.step();
     }
 
     fn oldest_sealed(index: *Index) Error!?u64 {

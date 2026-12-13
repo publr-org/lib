@@ -1,6 +1,7 @@
 //! What a filter on `*` says about the documents it can match, for a dataset to read fewer:
-//! its top-level `&&` clauses `attribute == value` and `attribute in [values]` whose value
-//! does not depend on the document (a literal, a `$param`, `^.field`). The filter is still
+//! its top-level `&&` clauses `attribute == value`, `attribute in [values]` and `attribute <
+//! value` (or `<=`, `>`, `>=`) whose value does not depend on the document (a literal, a
+//! `$param`, `^.field`, `now()`). The filter is still
 //! applied in full afterwards; hints only narrow.
 
 const std = @import("std");
@@ -72,6 +73,15 @@ fn read_hints(
 
         const node = context.query.node(pending[count]);
 
+        // The same for every document: true says nothing, anything else keeps none, which
+        // is the filter's to find.
+        if (node != .literal and constant(context, pending[count], 0)) {
+            const held = try evaluate_module.evaluate(context, pending[count], &element, depth);
+
+            whole_filter = whole_filter and held.is_true();
+            continue;
+        }
+
         switch (node) {
             .group => |inner| {
                 pending[count] = inner;
@@ -90,6 +100,29 @@ fn read_hints(
                 } else {
                     whole_filter = false;
                 },
+                .less, .less_equal, .greater, .greater_equal, .match => {
+                    if (try bound_of(context, binary, &element, depth)) |hint| {
+                        try found.append(context.arena, hint);
+                        // Which words match is the filter's to decide.
+                        whole_filter = whole_filter and hint.operator != .match;
+                    } else {
+                        whole_filter = false;
+                    }
+                },
+                .or_ => switch (try sides_of(context, pending[count], scope, depth)) {
+                    // One side always true: the clause lets every document through.
+                    .always => {},
+                    // The others are never true: this one says it all.
+                    .one => |side| {
+                        pending[count] = side;
+                        count += 1;
+                    },
+                    .either => |hint| {
+                        whole_filter = false;
+                        try found.append(context.arena, hint);
+                    },
+                    .unknown => whole_filter = false,
+                },
                 else => whole_filter = false,
             },
             else => whole_filter = false,
@@ -100,6 +133,150 @@ fn read_hints(
         .hints = found.items,
         // Clauses left unread past the most hints are not said.
         .whole = whole_filter and count == 0,
+    };
+}
+
+/// The sides of an `||` at most: more say nothing.
+const alternatives_max: u32 = 8;
+
+const Sides = union(enum) {
+    always,
+    one: Index,
+    either: Hint,
+    unknown,
+};
+
+/// What an `||` says: `slug == $slug || group == $group`, both sides' hints when each says
+/// something. A side that is the same for every document (`$query == ""`) either lets them
+/// all through or is as if it were not there.
+fn sides_of(
+    context: *Context,
+    index: Index,
+    scope: *const Scope,
+    depth: u32,
+) evaluate_module.Error!Sides {
+    std.debug.assert(index < context.query.nodes.len);
+
+    const element: Scope = .{
+        .this = .null,
+        .parent = scope,
+    };
+    var sides: [alternatives_max]Index = undefined;
+    var pending: [alternatives_max]Index = undefined;
+    var waiting: u32 = 1;
+    var count: u32 = 0;
+
+    pending[0] = index;
+
+    while (waiting > 0) {
+        waiting -= 1;
+
+        const side = pending[waiting];
+
+        if (constant(context, side, 0)) {
+            const held = try evaluate_module.evaluate(context, side, &element, depth);
+
+            if (held.is_true()) {
+                return .always;
+            }
+
+            continue;
+        }
+
+        const node = context.query.node(side);
+
+        if (node == .group) {
+            pending[waiting] = node.group;
+            waiting += 1;
+        } else if (node == .binary and node.binary.operator == .or_) {
+            if (waiting + 2 > pending.len) {
+                return .unknown;
+            }
+
+            pending[waiting] = node.binary.left;
+            pending[waiting + 1] = node.binary.right;
+            waiting += 2;
+        } else {
+            if (count == sides.len) {
+                return .unknown;
+            }
+
+            sides[count] = side;
+            count += 1;
+        }
+    }
+
+    if (count == 0) {
+        return .unknown;
+    }
+
+    if (count == 1) {
+        return .{
+            .one = sides[0],
+        };
+    }
+
+    const alternatives = try context.arena.alloc([]const Hint, count);
+
+    for (sides[0..count], alternatives) |side, *said| {
+        said.* = (try read_hints(context, side, scope, depth)).hints;
+
+        // A side that says nothing lets any document through.
+        if (said.len == 0) {
+            return .unknown;
+        }
+    }
+
+    return .{
+        .either = .{
+            .attribute = "",
+            .values = &.{},
+            .operator = .either,
+            .alternatives = alternatives,
+        },
+    };
+}
+
+/// `attribute > value` and the like, or the same the other way round.
+fn bound_of(
+    context: *Context,
+    binary: @FieldType(tree.Node, "binary"),
+    element: *const Scope,
+    depth: u32,
+) evaluate_module.Error!?Hint {
+    const left = context.query.node(binary.left);
+    const right = context.query.node(binary.right);
+    const field_first = left == .this_attribute and constant(context, binary.right, 0);
+    const field_second = right == .this_attribute and constant(context, binary.left, 0);
+
+    const matched = binary.operator == .match;
+
+    if (!field_first and (matched or !field_second)) {
+        return null;
+    }
+
+    const other = if (field_first) binary.right else binary.left;
+    const held = try evaluate_module.evaluate(context, other, element, depth);
+
+    if (held != .string and (matched or held != .number)) {
+        return null;
+    }
+
+    const one = try context.arena.alloc(Value, 1);
+
+    one[0] = held;
+
+    return .{
+        .attribute = if (field_first) left.this_attribute else right.this_attribute,
+        .values = one,
+        .operator = switch (binary.operator) {
+            .less => if (field_first) .less else .greater,
+            .less_equal => if (field_first) .less_equal else .greater_equal,
+            .greater => if (field_first) .greater else .less,
+            .greater_equal => if (field_first) .greater_equal else .less_equal,
+            .match => .match,
+            else => unreachable,
+        },
     };
 }
 
@@ -114,9 +291,9 @@ fn hint_of(
     var attribute: []const u8 = undefined;
     var other: Index = undefined;
 
-    const field_first = left == .this_attribute and outer(context, binary.right, 0);
+    const field_first = left == .this_attribute and constant(context, binary.right, 0);
     const field_second = binary.operator == .equal and right == .this_attribute and
-        outer(context, binary.left, 0);
+        constant(context, binary.left, 0);
 
     if (field_first) {
         attribute = left.this_attribute;
@@ -161,6 +338,23 @@ fn hint_of(
     };
 }
 
+/// Whether a clause reads nothing of the document: parameters, literals, what is around the
+/// filter, compared and joined. `$query == ""` is one.
+fn constant(context: *Context, index: Index, depth: u32) bool {
+    std.debug.assert(index < context.query.nodes.len);
+
+    if (depth > 16) {
+        return false;
+    }
+
+    return switch (context.query.node(index)) {
+        .binary => |binary| constant(context, binary.left, depth + 1) and
+            constant(context, binary.right, depth + 1),
+        .not_, .group => |inner| constant(context, inner, depth + 1),
+        else => outer(context, index, depth),
+    };
+}
+
 fn scalar(value: Value) bool {
     return value == .string or value == .number or value == .boolean;
 }
@@ -179,6 +373,7 @@ fn outer(context: *Context, index: Index, depth: u32) bool {
         .group => |inner| outer(context, inner, depth + 1),
         .negate, .positive => |inner| outer(context, inner, depth + 1),
         .array => |elements| all_outer(context, elements, depth),
+        .call => |called| called.arguments.len == 0 and std.mem.eql(u8, called.name, "now"),
         .traversal => |traversal| context.query.node(traversal.base) == .parent and
             only_attributes(traversal.steps),
         else => false,
