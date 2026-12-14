@@ -27,9 +27,8 @@ pub const State = struct {
     scratch: std.heap.FixedBufferAllocator,
     /// The sign-in throttle; see `Throttle` for the shape of a sign-in.
     throttle: throttle_module.Throttle,
-    /// The secret CSRF tokens are signed with — and the throttle's key — drawn at
-    /// `init` from the platform CSPRNG; tokens do not survive a restart, which
-    /// is what a session cookie expects anyway.
+    /// The secret CSRF tokens are signed with, and the throttle's key: the one `init` is
+    /// given, so tokens hold after a restart, else drawn from the platform CSPRNG.
     secret: [csrf.secret_len]u8,
     /// The dummy hash: made at `init`, or with `dummy_on_first_use` the first time a
     /// sign-in asks for it (`dummy_hash`), so a process that signs nobody in never spends a
@@ -73,9 +72,12 @@ pub const State = struct {
         /// caller then asks for it on every sign-in before looking the account up, so the
         /// first one costs the same whether the account exists or not.
         dummy_on_first_use: bool = false,
+        /// The secret to sign with, kept by the app so what it signed holds after a restart;
+        /// drawn at `init` when null.
+        secret: ?[csrf.secret_len]u8 = null,
     };
 
-    /// Allocates the scratch buffer for `options.params`, draws the secret, and
+    /// Allocates the scratch buffer for `options.params`, draws the secret (unless given), and
     /// hashes a random dummy password (unless `dummy_on_first_use`). Fails when the
     /// allocation fails or the platform cannot provide secure entropy.
     pub fn init(state: *State, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
@@ -95,7 +97,13 @@ pub const State = struct {
         errdefer gpa.rawFree(state.scratch_buffer, scratch_alignment, @returnAddress());
 
         state.scratch = std.heap.FixedBufferAllocator.init(state.scratch_buffer);
-        io.randomSecure(&state.secret) catch return error.EntropyUnavailable;
+
+        if (options.secret) |secret| {
+            state.secret = secret;
+        } else {
+            io.randomSecure(&state.secret) catch return error.EntropyUnavailable;
+        }
+
         state.throttle = .{};
         std.crypto.auth.hmac.sha2.HmacSha256.create(&state.throttle.secret, "throttle", &state.secret);
 
@@ -306,4 +314,33 @@ test "a dummy hash on first use is made when first asked for, the same every tim
 
     try std.testing.expect(!state.verify_password(first, "open sesame", std.testing.io));
     try std.testing.expectEqualStrings(first, state.dummy_hash());
+}
+
+test "a token signed with a kept secret holds after a restart; a drawn secret's does not" {
+    const session = "a session";
+    const secret: [csrf.secret_len]u8 = @splat(5);
+    var buffer: [csrf.token_len]u8 = undefined;
+    var before: State = undefined;
+    var after: State = undefined;
+    var drawn: State = undefined;
+
+    try before.init(std.testing.allocator, std.testing.io, .{
+        .params = password.params_test,
+        .secret = secret,
+    });
+    const token = csrf.token(before.secret, session, &buffer);
+    before.deinit();
+
+    try after.init(std.testing.allocator, std.testing.io, .{
+        .params = password.params_test,
+        .secret = secret,
+    });
+    defer after.deinit();
+    try drawn.init(std.testing.allocator, std.testing.io, .{
+        .params = password.params_test,
+    });
+    defer drawn.deinit();
+
+    try std.testing.expect(csrf.verify(after.secret, session, token));
+    try std.testing.expect(!csrf.verify(drawn.secret, session, token));
 }
