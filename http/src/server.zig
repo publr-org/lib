@@ -188,6 +188,23 @@ pub fn Server(comptime extension_modules: anytype) type {
         /// `Cookie` header full of cookies the app may expire. Null always answers 431.
         on_head_too_large: ?OnHeadTooLarge = null,
 
+        /// Called around everything the app runs for a request: the chain and the handler, a
+        /// streamed route's `open`, and its `finish`, which each are a piece of work of their own
+        /// (other requests are answered while a body arrives). What both see is the response as
+        /// it will go out, an error already a 500, so an app can decide about the whole of it in
+        /// one place. Null for none.
+        around: ?Around = null,
+
+        pub const Around = struct {
+            /// Whether the request goes on; false when `response` is the answer.
+            begin: *const fn (asked: Asked, response: *Response, ctx: *Context) bool,
+            /// Once the work is done, its response written; not called when `begin` said no.
+            end: *const fn (asked: Asked, response: *Response, ctx: *Context) void,
+        };
+        /// What is worked on: the request, null for the end of a streamed body, whose head
+        /// is gone by then.
+        pub const Asked = ?*const router_module.Request;
+
         pub const OnResponse = *const fn (req: *const router_module.Request, res: *const Response) void;
         pub const OnHeadTooLarge = *const fn (head: []const u8, out: *std.Io.Writer, ctx: *Context) bool;
 
@@ -350,9 +367,7 @@ pub fn Server(comptime extension_modules: anytype) type {
                 server_error(response, ctx);
                 return;
             };
-            stream.finish(state, response, ctx) catch {
-                server_error(response, ctx);
-            };
+            finish_stream(app, stream, state, response, ctx);
         }
 
         /// Runs `open` inside the middleware chain; the stream's state, or null when it
@@ -376,6 +391,11 @@ pub fn Server(comptime extension_modules: anytype) type {
             req.inner = &stripped;
             defer req.inner = original;
 
+            if (!begins(app, req, response, ctx)) {
+                return null;
+            }
+            defer ends(app, req, response, ctx);
+
             const next: App.Router.Next = .{
                 .router = &app.routes,
                 .index = 0,
@@ -394,6 +414,39 @@ pub fn Server(comptime extension_modules: anytype) type {
             }
 
             return ctx.slot.stream_state;
+        }
+
+        /// The end of a streamed body, its answer in `response`; refused before it, the stream
+        /// is dropped as one cut off.
+        fn finish_stream(
+            app: *App,
+            stream: *const App.Router.Stream,
+            state: *anyopaque,
+            response: *Response,
+            ctx: *Context,
+        ) void {
+            if (!begins(app, null, response, ctx)) {
+                stream.abort(state);
+                return;
+            }
+            defer ends(app, null, response, ctx);
+
+            stream.finish(state, response, ctx) catch |err| {
+                std.log.scoped(.publr_http).debug("stream finish error: {t}", .{err});
+                server_error(response, ctx);
+            };
+        }
+
+        fn begins(app: *App, asked: Asked, response: *Response, ctx: *Context) bool {
+            const around = app.around orelse return true;
+
+            return around.begin(asked, response, ctx);
+        }
+
+        fn ends(app: *App, asked: Asked, response: *Response, ctx: *Context) void {
+            if (app.around) |around| {
+                around.end(asked, response, ctx);
+            }
         }
 
         /// Whether a middleware asked for the body whole while the stream opened; the
@@ -526,6 +579,7 @@ pub fn Server(comptime extension_modules: anytype) type {
         }
 
         fn stream_end(engine: *Engine, slot: *engine_module.Slot) void {
+            const app: *App = @fieldParentPtr("engine", engine);
             const stream: *const App.Router.Stream = @ptrCast(@alignCast(slot.stream.?));
             const state = slot.stream_state.?;
             var arena_state = arena_trace.Arena.init(
@@ -539,10 +593,7 @@ pub fn Server(comptime extension_modules: anytype) type {
             var ctx = context_for(engine, slot, arena);
 
             slot.stream_state = null;
-            stream.finish(state, &response, &ctx) catch |err| {
-                std.log.scoped(.publr_http).debug("stream finish error: {t}", .{err});
-                server_error(&response, &ctx);
-            };
+            finish_stream(app, stream, state, &response, &ctx);
 
             const draining = engine.phase != .running;
             const worn_out = slot.served >= engine_module.requests_per_connection_max;
@@ -735,6 +786,11 @@ pub fn Server(comptime extension_modules: anytype) type {
                 return;
             }
 
+            if (!begins(app, req, response, ctx)) {
+                if (app.on_response) |on_response| on_response(req, response);
+                return;
+            }
+
             router_module.dispatch(&app.routes, req, response, ctx) catch |err| {
                 // The error name stays server-side: internal names (OutOfMemory,
                 // app-specific errors) are reconnaissance material on the wire.
@@ -749,6 +805,8 @@ pub fn Server(comptime extension_modules: anytype) type {
                     response.status = .internal_server_error;
                 };
             };
+
+            ends(app, req, response, ctx);
 
             if (app.on_response) |on_response| on_response(req, response);
         }
@@ -1508,6 +1566,106 @@ test "an offline app gives the whole body to a middleware that asks for it" {
     try std.testing.expectEqual(Status.ok, answered.status);
     try std.testing.expectEqualStrings("whole abc", answered.body);
     try std.testing.expectEqual(@as(u32, 0), tally.opened);
+}
+
+const around_watch = struct {
+    const Watch = struct {
+        refusing: bool = false,
+        begun: u32 = 0,
+        ended: u32 = 0,
+        finishing: u32 = 0,
+        seen: Status = .ok,
+    };
+
+    fn begin(asked: TestApp.Asked, response: *Response, ctx: *TestApp.Context) bool {
+        const watch: *Watch = @ptrCast(@alignCast(ctx.user_data.?));
+
+        watch.begun += 1;
+        watch.finishing += @intFromBool(asked == null);
+
+        if (watch.refusing) {
+            response.text(.service_unavailable, "not now") catch unreachable;
+        }
+
+        return !watch.refusing;
+    }
+
+    fn end(_: TestApp.Asked, response: *Response, ctx: *TestApp.Context) void {
+        const watch: *Watch = @ptrCast(@alignCast(ctx.user_data.?));
+
+        watch.ended += 1;
+        watch.seen = response.status;
+    }
+
+    fn broken(_: *Request, _: *Response, _: *TestApp.Context) anyerror!void {
+        return error.Broken;
+    }
+
+    fn open(_: *Request, _: *Response, ctx: *TestApp.Context) anyerror!?*anyopaque {
+        return ctx.user_data;
+    }
+
+    fn write(_: *anyopaque, _: []const u8) anyerror!void {}
+
+    fn finish(_: *anyopaque, response: *Response, _: *TestApp.Context) anyerror!void {
+        return response.text(.created, "kept");
+    }
+
+    fn abort(_: *anyopaque) void {}
+
+    const handlers: TestApp.Router.Stream = .{
+        .bytes_max = 10,
+        .open = &open,
+        .write = &write,
+        .finish = &finish,
+        .abort = &abort,
+    };
+};
+
+test "what an app runs around a request sees its whole answer, and may answer instead" {
+    var app = TestApp.offline(.{});
+    var watch: around_watch.Watch = .{};
+    app.user_data = &watch;
+    app.around = .{
+        .begin = &around_watch.begin,
+        .end = &around_watch.end,
+    };
+    app.router().get("/broken", &around_watch.broken);
+    app.router().stream(.post, "/upload", &around_watch.handlers);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const broken = try request_module.parse("GET /broken HTTP/1.1\r\nHost: h\r\n\r\n");
+    var request: Request = .{
+        .inner = &broken.complete,
+        .body = "",
+    };
+
+    _ = app.handle(arena, &request);
+    try std.testing.expectEqual(Status.internal_server_error, watch.seen);
+
+    const upload = "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n";
+    const sent = try request_module.parse(upload);
+    var streamed: Request = .{
+        .inner = &sent.complete,
+        .body = "abc",
+    };
+
+    // A streamed body is two pieces of work: its opening, then its end.
+    try std.testing.expectEqual(Status.created, app.handle(arena, &streamed).status);
+    try std.testing.expectEqual(@as(u32, 1), watch.finishing);
+    try std.testing.expectEqual(@as(u32, 3), watch.ended);
+
+    watch.refusing = true;
+
+    const refused = app.handle(arena, &request);
+
+    try std.testing.expectEqual(Status.service_unavailable, refused.status);
+    try std.testing.expectEqualStrings("not now", refused.body);
+    try std.testing.expectEqual(Status.service_unavailable, app.handle(arena, &streamed).status);
+    try std.testing.expectEqual(@as(u32, 3), watch.ended);
 }
 
 /// `text` written `count` times over.

@@ -68,11 +68,17 @@ pub const Transaction = struct {
     /// `db.transaction_depth` by one; the matching `commit` or `rollback`
     /// restores it. Fails with `error.Sqlite` if SQLite refuses (already
     /// logged); nesting past `depth_max` asserts.
+    /// While the runtime refuses writes (`Runtime.refusing`), `error.Busy` at once.
     pub fn begin(db: *Database) Error!Transaction {
         std.debug.assert(db.transaction_depth < depth_max);
         std.debug.assert(depth_max == savepoint_sql.len);
 
         if (db.transaction_depth == 0) {
+            if (db.runtime.refusing) {
+                db.runtime.refused += 1;
+                return error.Busy;
+            }
+
             try db.exec("BEGIN IMMEDIATE");
         } else {
             switch (db.transaction_depth) {
@@ -82,10 +88,26 @@ pub const Transaction = struct {
         }
 
         db.transaction_depth += 1;
+        db.wrote[db.transaction_depth] = false;
 
         return .{
             .db = db,
             .depth = db.transaction_depth,
+        };
+    }
+
+    /// Opens the outermost transaction without beginning it: the first statement inside does
+    /// (`Database.transaction_late`).
+    pub fn begin_late(db: *Database, wait_ms: u32) Transaction {
+        std.debug.assert(db.transaction_depth == 0);
+        std.debug.assert(wait_ms <= lib.busy_timeout_ms_max);
+
+        db.late_wait_ms = wait_ms;
+        db.transaction_depth = 1;
+
+        return .{
+            .db = db,
+            .depth = 1,
         };
     }
 
@@ -112,12 +134,23 @@ pub const Transaction = struct {
         std.debug.assert(!transaction.finished);
         std.debug.assert(transaction.depth == transaction.db.transaction_depth);
 
+        // Put off and not begun since: nothing was read or written.
+        if (transaction.db.late_wait_ms != null) {
+            transaction.finish();
+
+            return;
+        }
+
         if (transaction.depth == 1) {
             try transaction.db.exec("COMMIT");
         } else {
             switch (transaction.depth) {
                 inline 2...depth_max => |depth| try transaction.db.exec(release_sql[depth - 1]),
                 else => unreachable,
+            }
+
+            if (transaction.db.wrote[transaction.depth]) {
+                transaction.db.wrote[transaction.depth - 1] = true;
             }
         }
 
@@ -177,10 +210,32 @@ pub const Transaction = struct {
     }
 
     fn finish(transaction: *Transaction) void {
-        transaction.db.transaction_depth -= 1;
+        const db = transaction.db;
+
+        db.wrote[transaction.depth] = false;
+        db.transaction_depth -= 1;
         transaction.finished = true;
+
+        // One around it that was put off with it still is.
+        if (db.transaction_depth == 0) {
+            db.late_wait_ms = null;
+            db.off_version = null;
+        }
     }
 };
+
+/// The savepoints of every nested transaction open on `db`, made again in one begun again.
+pub fn savepoints_again(db: *Database) Error!void {
+    std.debug.assert(db.transaction_depth > 0);
+    std.debug.assert(db.late_wait_ms == null);
+
+    for (1..db.transaction_depth) |open| {
+        switch (open) {
+            inline 1...depth_max - 1 => |depth| try db.exec(savepoint_sql[depth]),
+            else => unreachable,
+        }
+    }
+}
 
 const savepoint_sql = sql_per_depth("SAVEPOINT sp_");
 const release_sql = sql_per_depth("RELEASE sp_");

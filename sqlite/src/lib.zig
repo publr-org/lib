@@ -57,6 +57,7 @@ const misuse: c_int = 21; // SQLITE_MISUSE
 const interrupt: c_int = 9; // SQLITE_INTERRUPT
 const stmt_status_vm_step: c_int = 4; // SQLITE_STMTSTATUS_VM_STEP
 const toobig: c_int = 18; // SQLITE_TOOBIG
+const auth: c_int = 23; // SQLITE_AUTH
 const limit_length: c_int = 0; // SQLITE_LIMIT_LENGTH
 
 // Fundamental datatypes, from sqlite3.h.
@@ -98,6 +99,18 @@ extern fn sqlite3_progress_handler(
     callback: ?*const fn (?*anyopaque) callconv(.c) c_int,
     context: ?*anyopaque,
 ) void;
+extern fn sqlite3_set_authorizer(
+    db: ?*DbHandle,
+    callback: ?*const fn (
+        ?*anyopaque,
+        c_int,
+        ?[*:0]const u8,
+        ?[*:0]const u8,
+        ?[*:0]const u8,
+        ?[*:0]const u8,
+    ) callconv(.c) c_int,
+    context: ?*anyopaque,
+) c_int;
 extern fn sqlite3_db_config(db: ?*DbHandle, op: c_int, ...) c_int;
 extern fn sqlite3_errcode(db: ?*DbHandle) c_int;
 extern fn sqlite3_extended_errcode(db: ?*DbHandle) c_int;
@@ -261,6 +274,14 @@ pub const Runtime = struct {
     /// Connections opened on this runtime and not yet closed. `deinit`
     /// asserts it is zero — a leaked connection is a bug, not a cleanup job.
     open_count: u32 = 0,
+    /// Whether every write to a database opened on this runtime is refused at once, with
+    /// `error.Busy`, instead of waiting for a lock someone else is known to keep. Reads, and
+    /// writes to a connection's own temporary tables, go on. Set and cleared by the caller,
+    /// never while a transaction is open.
+    refusing: bool = false,
+    /// Writes refused since the caller last set this to zero: what tells an answer that
+    /// needed one from an answer that did not.
+    refused: u32 = 0,
 
     pub const Options = struct {
         /// At least `heap_bytes_min` bytes and a power of two (asserted).
@@ -358,6 +379,24 @@ pub const Database = struct {
     /// each `transaction` and restored by the matching commit or rollback.
     /// Owned by `Transaction`; consumers read it at most, never write it.
     transaction_depth: u32 = 0,
+    /// How long a statement waits for another process's lock (`Options.busy_timeout_ms`).
+    busy_timeout_ms: u32 = 0,
+    /// Set while the open transaction has not begun yet (`transaction_late`): how long its
+    /// beginning waits for another process's lock. Owned by `Transaction`.
+    late_wait_ms: ?u32 = null,
+    /// Whether such a transaction was refused the lock as it began since this was last
+    /// cleared: what ran inside may have gone on without a statement it needed. Set by the
+    /// library, cleared by whoever reads it.
+    late_refused: bool = false,
+    /// Whether another connection wrote while a transaction was put off midway (`put_off`)
+    /// since this was last cleared: what was read before may no longer be so. Set by the
+    /// library, cleared by whoever reads it.
+    changed_while_off: bool = false,
+    /// The database as it was when the open transaction was put off (`data_version`).
+    off_version: ?i64 = null,
+    /// Whether anything was written inside each transaction still open, by its depth; one
+    /// kept hands it to the one around it. What `put_off` asks. Owned by `Transaction`.
+    wrote: [transaction_module.depth_max + 1]bool = @splat(false),
     /// The work any statement may do when `limit_work` sets nothing closer
     /// (`limit_work_standing`); null for as much as it takes.
     work_standing: ?u32 = null,
@@ -422,6 +461,7 @@ pub const Database = struct {
         return .{
             .runtime = runtime,
             .handle = handle.?,
+            .busy_timeout_ms = options.busy_timeout_ms,
         };
     }
 
@@ -480,6 +520,125 @@ pub const Database = struct {
     /// commit/rollback contract.
     pub fn transaction(db: *Database) Error!Transaction {
         return Transaction.begin(db);
+    }
+
+    /// `transaction`, its beginning put off until the first statement inside it: until then
+    /// the database is not locked, and other processes write. What is read inside is as it is
+    /// from that first statement on, so a value read and written back never loses another
+    /// process's write. For work that goes on after waiting for something else, a call to
+    /// another server, which no lock may wait on.
+    ///
+    /// ```zig
+    /// var transaction = try db.transaction_late(60_000);
+    /// defer transaction.rollback();
+    /// const answer = ask_another_server();  // not locked
+    /// // … reads and writes …
+    /// try transaction.commit();
+    /// ```
+    ///
+    /// The first statement waits up to `wait_ms` (at most `busy_timeout_ms_max`, asserted) for
+    /// another process's lock, whatever the connection's own timeout, then fails with
+    /// `error.Busy`; nothing is lost, and the next statement begins it. Only at depth 0
+    /// (asserted); ended without a statement inside, it never touched the database.
+    pub fn transaction_late(db: *Database, wait_ms: u32) Transaction {
+        return Transaction.begin_late(db, wait_ms);
+    }
+
+    /// The open transaction's writes so far kept, and what follows in it put off as
+    /// `transaction_late` does: nothing is locked until the next statement. True when so.
+    ///
+    /// ```zig
+    /// var transaction = try db.transaction();
+    /// defer transaction.rollback();
+    /// // … writes: kept from here on …
+    /// _ = try db.put_off(60_000);
+    /// const answer = ask_another_server();  // not locked
+    /// // … writes: a transaction of their own …
+    /// try transaction.commit();
+    /// ```
+    ///
+    /// Nested transactions may be open, if nothing was written in them: theirs is the next
+    /// part alone, and each ends as it would have. False, with nothing changed, when one was
+    /// written in: keeping half of it is not this call's to decide.
+    pub fn put_off(db: *Database, wait_ms: u32) Error!bool {
+        std.debug.assert(db.transaction_depth > 0);
+        std.debug.assert(wait_ms <= busy_timeout_ms_max);
+
+        if (db.late_wait_ms != null) {
+            return true;
+        }
+
+        for (db.wrote[2 .. db.transaction_depth + 1]) |wrote| {
+            if (wrote) {
+                return false;
+            }
+        }
+
+        const version = try db.data_version();
+
+        // It ends every savepoint in it too; `begin_put_off` makes them again.
+        try db.exec("COMMIT");
+        db.off_version = version;
+        db.late_wait_ms = wait_ms;
+        db.wrote[1] = false;
+
+        return true;
+    }
+
+    /// A number that is another once another connection has committed a write, and the same
+    /// after this one's own.
+    fn data_version(db: *Database) Error!i64 {
+        var select = try db.prepare("PRAGMA data_version");
+        defer select.finalize();
+
+        const found = try select.step();
+
+        std.debug.assert(found);
+
+        return select.read_int();
+    }
+
+    /// Whether anything was written in the open transaction, the nested ones included, since
+    /// it began or was last put off.
+    pub fn has_written(db: *const Database) bool {
+        return std.mem.indexOfScalar(bool, db.wrote[0 .. db.transaction_depth + 1], true) != null;
+    }
+
+    /// The open transaction begun now, if it was put off: for work that must not start
+    /// without the lock.
+    pub fn begin_put_off(db: *Database) Error!void {
+        const wait_ms = db.late_wait_ms orelse return;
+
+        std.debug.assert(db.transaction_depth > 0);
+
+        db.late_wait_ms = null;
+        errdefer {
+            db.late_wait_ms = wait_ms;
+            db.late_refused = true;
+        }
+
+        if (db.runtime.refusing) {
+            db.runtime.refused += 1;
+            return error.Busy;
+        }
+
+        _ = sqlite3_busy_timeout(db.handle, @intCast(wait_ms));
+        defer _ = sqlite3_busy_timeout(db.handle, @intCast(db.busy_timeout_ms));
+
+        try db.exec("BEGIN IMMEDIATE");
+        errdefer db.exec("ROLLBACK") catch |err| {
+            std.debug.panic("sqlite: rollback failed ({t})", .{err});
+        };
+
+        if (db.off_version) |version| {
+            if (try db.data_version() != version) {
+                db.changed_while_off = true;
+            }
+        }
+
+        // The nested ones put off with it, as they were: nothing was written in any.
+        try transaction_module.savepoints_again(db);
+        db.off_version = null;
     }
 
     /// Runs one or more `;`-separated statements that return no rows: DDL,
@@ -554,6 +713,14 @@ pub const Database = struct {
     }
 
     pub fn exec(db: *Database, comptime sql: [*:0]const u8) Error!void {
+        try db.begin_put_off();
+        db.guard_writes();
+        defer db.unguard_writes();
+
+        if (db.transaction_depth > 0 and !controls(sql)) {
+            db.wrote[db.transaction_depth] = true;
+        }
+
         const code = sqlite3_exec(db.handle, sql, null, null, null);
 
         if (code != ok) {
@@ -615,6 +782,11 @@ pub const Database = struct {
         std.debug.assert(sql.len > 0);
         std.debug.assert(sql.len <= std.math.maxInt(c_int));
 
+        try db.begin_put_off();
+
+        db.guard_writes();
+        defer db.unguard_writes();
+
         var handle: ?*StmtHandle = null;
         const code = sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &handle, null);
 
@@ -622,10 +794,33 @@ pub const Database = struct {
             return db.fail(code);
         }
 
+        // Counted as written once it could write, whether it is run or not.
+        if (db.transaction_depth > 0 and sqlite3_stmt_readonly(handle) == 0) {
+            db.wrote[db.transaction_depth] = true;
+        }
+
         return .{
             .db = db.handle,
             .handle = handle.?,
         };
+    }
+
+    /// While the runtime refuses writes, what `sql` would change is looked at as it is
+    /// compiled: a statement that writes to anything but a temporary table never exists.
+    fn guard_writes(db: *Database) void {
+        if (db.runtime.refusing) {
+            const code = sqlite3_set_authorizer(db.handle, &refuse_write, db.runtime);
+
+            std.debug.assert(code == ok);
+        }
+    }
+
+    fn unguard_writes(db: *Database) void {
+        if (db.runtime.refusing) {
+            const code = sqlite3_set_authorizer(db.handle, null, null);
+
+            std.debug.assert(code == ok);
+        }
     }
 
     /// Rows changed by the most recent INSERT, UPDATE, or DELETE on this
@@ -768,6 +963,24 @@ pub const Database = struct {
         return fail_on(db.handle, code);
     }
 };
+
+/// Whether `sql` only opens or ends a transaction, or reads or sets how the connection works.
+fn controls(sql: [*:0]const u8) bool {
+    const words = [_][]const u8{
+        "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "PRAGMA",
+    };
+
+    // Its first word alone: a schema's script is long.
+    for (words) |word| {
+        for (word, 0..) |char, index| {
+            if (sql[index] != char) {
+                break;
+            }
+        } else return true;
+    }
+
+    return false;
+}
 
 /// A BLOB column in a `Statement.read` row struct: the bytes as stored, duped
 /// into the arena. `[]const u8` reads a column as text; `Blob` says the
@@ -1213,6 +1426,9 @@ fn fail_on(handle: *DbHandle, code: c_int) Error {
             std.log.debug("sqlite: {s} (code {d})", .{ sqlite3_errmsg(handle), code });
             return error.Constraint;
         },
+        // Refused while the runtime takes no writes (`Runtime.refusing`): to the caller the
+        // same as a lock that never came free.
+        auth => return error.Busy,
         busy, locked => {
             std.log.debug("sqlite: {s} (code {d})", .{ sqlite3_errmsg(handle), code });
             return error.Busy;
@@ -1277,6 +1493,53 @@ fn stop_working(context: ?*anyopaque) callconv(.c) c_int {
     db.work_stopped = true;
 
     return 1;
+}
+
+// Action codes of the authorizer, from sqlite3.h, that change a database.
+const writing_actions = [_]c_int{
+    1, // SQLITE_CREATE_INDEX
+    2, // SQLITE_CREATE_TABLE
+    7, // SQLITE_CREATE_TRIGGER
+    8, // SQLITE_CREATE_VIEW
+    9, // SQLITE_DELETE
+    10, // SQLITE_DROP_INDEX
+    11, // SQLITE_DROP_TABLE
+    16, // SQLITE_DROP_TRIGGER
+    17, // SQLITE_DROP_VIEW
+    18, // SQLITE_INSERT
+    23, // SQLITE_UPDATE
+    26, // SQLITE_ALTER_TABLE
+    27, // SQLITE_REINDEX
+    28, // SQLITE_ANALYZE
+    29, // SQLITE_CREATE_VTABLE
+    30, // SQLITE_DROP_VTABLE
+};
+
+/// The authorizer `Runtime.refusing` sets: asked for each thing a statement would do as it is
+/// compiled, it denies what changes a database that is not the connection's own temporary one.
+fn refuse_write(
+    context: ?*anyopaque,
+    action: c_int,
+    _: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+    database: ?[*:0]const u8,
+    _: ?[*:0]const u8,
+) callconv(.c) c_int {
+    const runtime: *Runtime = @ptrCast(@alignCast(context.?));
+
+    if (std.mem.indexOfScalar(c_int, &writing_actions, action) == null) {
+        return ok;
+    }
+
+    if (database) |name| {
+        if (std.mem.eql(u8, std.mem.span(name), "temp")) {
+            return ok;
+        }
+    }
+
+    runtime.refused += 1;
+
+    return 1; // SQLITE_DENY
 }
 
 /// The most memory the engine held at once since the last reset, in bytes: from its fixed

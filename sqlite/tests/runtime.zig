@@ -196,3 +196,45 @@ test "limit_size stops a value growing past its cap, then lifts" {
 
     try std.testing.expect(try again.step());
 }
+
+test "while the runtime refuses writes, each is Busy at once and reads go on" {
+    var runtime = try sqlite.Runtime.init(.{});
+    defer runtime.deinit();
+
+    var db = try sqlite.Database.open(&runtime, ":memory:", .{});
+    defer db.close();
+
+    try db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)");
+    try db.exec("CREATE VIRTUAL TABLE words USING fts5(text)");
+    try db.exec("INSERT INTO notes (text) VALUES ('kept')");
+    try db.exec("INSERT INTO words (text) VALUES ('kept')");
+
+    runtime.refusing = true;
+
+    try std.testing.expectError(error.Busy, db.transaction());
+    try std.testing.expectEqual(@as(u32, 0), db.transaction_depth);
+    try std.testing.expectError(error.Busy, db.exec("DELETE FROM notes"));
+    try std.testing.expectError(error.Busy, db.exec("DROP TABLE notes"));
+    try std.testing.expectError(error.Busy, db.prepare("UPDATE notes SET text = 'lost'"));
+    try std.testing.expectError(error.Busy, db.prepare("INSERT INTO words (text) VALUES ('x')"));
+    try std.testing.expectEqual(@as(u32, 5), runtime.refused);
+
+    // A read, and the temporary table a read gathers in, go on.
+    {
+        var words = try db.prepare("SELECT count(*) FROM words WHERE words MATCH 'kept'");
+        defer words.finalize();
+
+        try std.testing.expect(try words.step());
+        try std.testing.expectEqual(@as(i64, 1), words.read_int());
+    }
+
+    try db.exec("CREATE TEMP TABLE gathered (id INTEGER)");
+    try db.exec("INSERT INTO temp.gathered (id) SELECT id FROM notes");
+    try db.exec("DROP TABLE temp.gathered");
+    try std.testing.expectEqual(@as(u32, 5), runtime.refused);
+
+    runtime.refusing = false;
+
+    try db.exec("UPDATE notes SET text = 'saved'");
+    try std.testing.expectEqual(@as(u32, 1), db.changes());
+}
