@@ -52,3 +52,35 @@ test "what was published: a changed hash, a forgotten artifact, a name given; re
     try std.testing.expect((try world.index.published_since(world.arena(), 9)).reset);
     try std.testing.expectEqual(@as(u64, 0), (try world.index.changes_since(world.arena(), 0)).revision);
 }
+
+test "everything published: every earlier reader is reset once, later ones read on" {
+    var world: helper.World = undefined;
+    try world.open(.{
+        .quiet_ms = 0,
+    });
+    defer world.close();
+    try world.index.publish(&.{"www:/a"});
+    const before = try world.index.published_revision();
+    try world.index.publish_all();
+    // What is published next does not make the log reach back again.
+    try world.index.publish(&.{"www:/b"});
+
+    const told = try world.index.published_since(world.arena(), before);
+    try std.testing.expect(told.reset);
+    try std.testing.expect(told.revision > before);
+    try std.testing.expect(!(try world.index.published_since(world.arena(), told.revision)).reset);
+
+    try world.index.publish(&.{"www:/c"});
+    const next = try world.index.published_since(world.arena(), told.revision);
+    try std.testing.expect(!next.reset);
+    try std.testing.expectEqual(@as(usize, 1), next.names.len);
+    try std.testing.expectEqualStrings("www:/c", next.names[0]);
+
+    // On a log nothing was ever published in, too.
+    var empty: helper.World = undefined;
+    try empty.open(.{});
+    defer empty.close();
+    try empty.index.publish_all();
+    try std.testing.expect((try empty.index.published_since(empty.arena(), 0)).reset);
+    try std.testing.expect(!(try empty.index.published_since(empty.arena(), 1)).reset);
+}

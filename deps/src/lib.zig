@@ -517,6 +517,19 @@ pub const Index = struct {
         try transaction.commit();
     }
 
+    /// Something changed that has no name in the log: whoever follows it is told
+    /// once to drop everything. The log is emptied and reaches back no further
+    /// than its next revision, so a read after any earlier one answers `reset`.
+    pub fn publish_all(index: *Index) Error!void {
+        var transaction = try index.db.transaction();
+        defer transaction.rollback();
+        const next = (try index.published_revision()) + 1;
+        try index.db.exec("DELETE FROM deps_published");
+        try index.put_meta(published_log.revision_meta, @intCast(next));
+        try index.put_meta(published_log.floor_meta, @intCast(next));
+        try transaction.commit();
+    }
+
     pub fn published_revision(index: *Index) Error!u64 {
         return @intCast((try index.get_meta(published_log.revision_meta)) orelse 0);
     }
@@ -573,7 +586,8 @@ pub const Index = struct {
             try insert.exec();
         }
         try index.put_meta(log.revision_meta, @intCast(next));
-        const floor = next -| index.options.replay_max;
+        // Never back below where `publish_all` put it.
+        const floor = @max(try index.floor_of(log), next -| index.options.replay_max);
         var prune = try index.db.prepare("DELETE FROM " ++ log.table ++ " WHERE revision <= ?1");
         defer prune.finalize();
         try prune.bind_int(1, @intCast(floor));
