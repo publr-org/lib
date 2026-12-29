@@ -207,6 +207,20 @@ pub fn upgrade(server: *Engine, slot: *Slot) void {
     slot.write_pos = 0;
 }
 
+/// A body sent from a file goes out of a head buffer once its head has gone: the response
+/// buffer is back for others however slowly the client reads, and the pool holds two head
+/// buffers for every slot, so this never waits.
+pub fn write_from_head(server: *Engine, slot: *Slot) void {
+    std.debug.assert(slot.state == .writing);
+    std.debug.assert(slot.write_pos == slot.write_len);
+
+    give_write(server, slot);
+    slot.write_buffer = server.heads.take() orelse unreachable;
+    slot.write_held = .head;
+    slot.write_len = 0;
+    slot.write_pos = 0;
+}
+
 /// Everything back, as the slot closes; out of the waiters it was among.
 pub fn give_all(server: *Engine, slot: *Slot) void {
     std.debug.assert(slot.state != .free);

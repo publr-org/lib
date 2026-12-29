@@ -25,8 +25,11 @@ const connection = @import("connection.zig");
 const arena_trace = @import("arena_trace.zig");
 const pool_module = @import("pool.zig");
 const lending = @import("lending.zig");
+const later = @import("later.zig");
+const relay = @import("relay.zig");
+const watch = @import("watch.zig");
 
-const connections_limit: u32 = 1 << 18;
+pub const connections_limit: u32 = 1 << 18;
 /// After this many requests on one keep-alive connection the engine answers the next
 /// one with `Connection: close` — a cheap guard against a client holding a slot
 /// forever, not a throughput limit.
@@ -43,6 +46,8 @@ const backlog_min: u31 = 128;
 const backlog_max: u31 = 4096;
 const scan_interval_ms: u32 = 500;
 const fd_margin: u32 = 64;
+/// Descriptors of works the loop reads for (`watch.zig`): process output pipes, say.
+const watched_fds: u32 = watch.fds_max * watch.watches_max;
 
 /// Debug builds serve this machine only; release builds serve all interfaces.
 const address_default: [4]u8 = if (@import("builtin").mode == .debug)
@@ -87,6 +92,13 @@ pub const Options = struct {
     /// reader is slow keep one. A request ready while all are lent waits, unanswered, until
     /// one is given back.
     responses_max: u32 = 64,
+    /// Response bodies sent from a file (`Response.send_file`), made in pieces
+    /// (`send_pieces`) or relayed from another server (`Context.relay`) at once, each
+    /// keeping its file or socket open (a body in pieces may hold one too) and a head
+    /// buffer, never a response buffer. A response with one past it is answered 503
+    /// instead, counted in `Counters.files_refused_total`, so open files stay under what
+    /// `files_needed` asks of the OS.
+    file_bodies_max: u32 = 64,
     /// The per-request arena; 0 for twice `response_bytes_max`. One buffer serves every
     /// slot, as dispatch runs one request at a time.
     arena_bytes: u32 = 0,
@@ -138,24 +150,28 @@ pub fn fitted_to_files(files_max: u64, options: Options) Error!Options {
         return options;
     }
 
-    if (files_max <= fd_margin + 1) {
+    const kept: u64 = @as(u64, fd_margin) + options.file_bodies_max + watched_fds;
+
+    if (files_max <= kept + 1) {
         return error.FileLimitTooLow;
     }
 
     var fitted = options;
 
-    fitted.connections_max = @intCast(@min(files_max - fd_margin, connections_limit));
+    fitted.connections_max = @intCast(@min(files_max - kept, connections_limit));
 
     std.debug.assert(files_needed(&fitted) <= files_max);
 
     return fitted;
 }
 
-/// Open-file descriptors the server needs: one per connection slot plus a
-/// fixed margin for the listener, the event queue, and the application's own
-/// files. `init` raises the process's soft limit to this; the CLI banner prints it.
+/// Open-file descriptors the server needs: one per connection slot, one per body sent from a
+/// file or relayed (`file_bodies_max`), the descriptors of works the loop reads for, plus a
+/// fixed margin for the listener, the event queue, and the application's own files. `init`
+/// raises the process's soft limit to this; the CLI banner prints it.
 pub fn files_needed(options: *const Options) u64 {
-    return @as(u64, options.connections_max) + fd_margin;
+    return @as(u64, options.connections_max) + options.file_bodies_max + fd_margin +
+        watched_fds;
 }
 
 /// A slot buffer or the arena: reserved, not written. The generic `alloc` fills new memory
@@ -231,6 +247,9 @@ pub const Counters = struct {
     accept_errors_total: u64 = 0,
     /// Event-interest registrations that failed; each one cost a connection.
     event_errors_total: u64 = 0,
+    /// Responses refused with 503 because `Options.file_bodies_max` bodies were being sent
+    /// from files or made in pieces already.
+    files_refused_total: u64 = 0,
     /// Connections open right now.
     active: u32 = 0,
     /// The highest `active` has been.
@@ -296,7 +315,9 @@ pub const Phase = enum {
     stopped,
 };
 
-const State = enum { free, reading, streaming, writing, upgraded };
+/// `.working`: the request waits for work on a thread of its own (`later.zig`), not read.
+/// `.relaying`: its answer comes from another server, passed on as it arrives (`relay.zig`).
+const State = enum { free, reading, streaming, writing, upgraded, working, relaying };
 
 /// One connection's state from accept to close — the engine-side record an extension
 /// works with after taking the connection over. Slots are preallocated, one per
@@ -365,6 +386,21 @@ pub const Slot = struct {
     /// Set by a middleware while a stream opens (`Context.whole_body`): the stream is
     /// dropped, and the request is read whole and routed as any other.
     whole_body: bool = false,
+    /// While a response's body is sent from a file (`Response.send_file`): the file, until
+    /// the body has drained or the connection closes.
+    file: ?std.Io.File.Handle = null,
+    /// Where in `file` the body's next piece is read from.
+    file_offset: u64 = 0,
+    /// Bytes of the body still to read from `file`, or to make from `pieces`.
+    file_left: u64 = 0,
+    /// While a response's body is made a piece at a time (`Response.send_pieces`): what
+    /// makes them, until the body has drained or the connection closes.
+    pieces: ?@import("http/response.zig").PieceBody = null,
+    /// While a request is routed again once its work is done: the work (`Context.worked`).
+    worked: ?*later.Work = null,
+    /// While the response is relayed from another server (`Context.relay`): its socket and
+    /// how far the exchange is.
+    relayed: relay.Relayed = .{},
 };
 
 /// What the app layer does with a request whose head is in, before its body: a streamed
@@ -478,6 +514,11 @@ pub const Engine = struct {
     free_count: u32,
     /// Slots with pipelined requests waiting past this tick's fairness budget.
     pending_total: u32 = 0,
+    /// Bodies being sent from a file, made in pieces or relayed right now, at most
+    /// `options.file_bodies_max`.
+    files_open: u32 = 0,
+    /// Work handed to threads while requests wait for it (`later.zig`).
+    works: later.Table = .{},
     /// The always-on tallies; see `Counters`.
     counters: Counters = .{},
     /// Running, draining, or stopped; see `Phase`.
@@ -527,7 +568,11 @@ pub const Engine = struct {
         const listener = try socket.listen_tcp(options.address, options.port, backlog(&options));
         errdefer socket.close(listener);
 
-        var loop = try event.Loop.init(gpa, events_max, options.connections_max + 4);
+        // A relayed answer's other server is one more socket in the loop, among the file
+        // bodies; a watched work's descriptors more again.
+        const registrations = options.connections_max + options.file_bodies_max +
+            2 * watch.watches_max + 4;
+        var loop = try event.Loop.init(gpa, events_max, registrations);
         errdefer loop.deinit();
 
         try loop.add_listener(listener);
@@ -622,9 +667,15 @@ pub const Engine = struct {
     /// state, and poisons the value. Connections still open are dropped without a
     /// response; `stop` first and drain if that matters.
     pub fn deinit(server: *Engine) void {
+        later.deinit(server);
+
         for (server.slots) |*slot| {
             if (slot.state != .free) {
                 socket.close(slot.fd);
+            }
+
+            if (slot.relayed.origin != socket.invalid) {
+                socket.close(slot.relayed.origin);
             }
         }
 
@@ -699,7 +750,8 @@ pub const Engine = struct {
         std.debug.assert(server.free_count <= server.slots.len);
         std.debug.assert(timeout_cap_ms >= 0);
 
-        const timeout = @min(server.wait_timeout_ms(), timeout_cap_ms);
+        const capped = @min(server.wait_timeout_ms(), timeout_cap_ms);
+        const timeout = later.wait_cap_ms(server, capped);
         const events = try server.loop.wait(timeout);
         var listener_ready = false;
 
@@ -713,6 +765,7 @@ pub const Engine = struct {
             }
         }
 
+        later.collect(server);
         server.service_pending();
 
         if (listener_ready and server.phase == .running) {
@@ -762,8 +815,15 @@ pub const Engine = struct {
     }
 
     fn dispatch(server: *Engine, item: event.Event) void {
-        const index: u32 = @truncate(item.token);
+        const marked: u32 = @truncate(item.token);
         const generation: u32 = @intCast(item.token >> 32);
+
+        // A work's descriptor (`watch.zig`): its slot may have gone meanwhile.
+        if (watch.is_watched(marked)) {
+            return watch.service(server, marked, generation);
+        }
+
+        const index = marked & ~relay.origin_flag;
 
         std.debug.assert(item.token < event.token_reserved_first);
 
@@ -774,6 +834,15 @@ pub const Engine = struct {
         const slot = &server.slots[index];
 
         if (slot.state == .free or slot.generation != generation) {
+            return;
+        }
+
+        // The other server of a relayed answer, not the connection itself.
+        if (marked != index) {
+            if (slot.state == .relaying) {
+                relay.service_origin(server, slot, item);
+            }
+
             return;
         }
 
@@ -814,6 +883,10 @@ pub const Engine = struct {
                     }
                 }
             },
+            .working => if (item.eof) {
+                connection.close_slot(server, slot);
+            },
+            .relaying => relay.service_visitor(server, slot, item),
             .free => unreachable,
         }
     }
@@ -953,6 +1026,11 @@ pub const Engine = struct {
                 }
             }
 
+            if (slot.state == .relaying) {
+                relay.expired(server, slot);
+                continue;
+            }
+
             server.counters.timed_out_total += 1;
             connection.close_slot(server, slot);
         }
@@ -1003,7 +1081,8 @@ test "a low open-file limit lowers the connections instead of refusing to start"
     try std.testing.expectEqual(@as(u32, 4096), roomy.connections_max);
 
     const vm_init = try fitted_to_files(4096, asked);
-    try std.testing.expectEqual(@as(u32, 4096 - fd_margin), vm_init.connections_max);
+    const kept = fd_margin + asked.file_bodies_max + watched_fds;
+    try std.testing.expectEqual(@as(u32, 4096 - kept), vm_init.connections_max);
     try std.testing.expect(files_needed(&vm_init) <= 4096);
 
     try std.testing.expectError(error.FileLimitTooLow, fitted_to_files(fd_margin, asked));

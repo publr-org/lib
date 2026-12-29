@@ -27,6 +27,8 @@ pub const Hint = struct {
         greater_equal,
         /// `name match "ada*"`: the one value is the pattern.
         match,
+        /// `$id in category`: the attribute is an array, one of its items the one value.
+        holds,
         either,
     };
 };

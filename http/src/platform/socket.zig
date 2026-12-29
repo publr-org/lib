@@ -32,6 +32,10 @@ pub const read_small_file = impl.read_small_file;
 pub const FileRead = impl.FileRead;
 pub const read_file = impl.read_file;
 pub const open_under = impl.open_under;
+pub const read_at = impl.read_at;
+pub const close_file = impl.close_file;
+pub const regular_file = impl.regular_file;
+pub const RegularFile = impl.RegularFile;
 
 test {
     _ = impl;

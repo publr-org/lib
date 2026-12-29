@@ -11,6 +11,9 @@ const request_module = @import("http/request.zig");
 const response_module = @import("http/response.zig");
 const engine_module = @import("engine.zig");
 const lending = @import("lending.zig");
+const file_body = @import("file_body.zig");
+const later = @import("later.zig");
+const relay = @import("relay.zig");
 const status_module = @import("http/status.zig");
 const Status = status_module.Status;
 
@@ -71,6 +74,7 @@ pub fn process_requests(server: *Engine, slot: *Slot) void {
                 slot.served += 1;
                 server.counters.requests_total += 1;
                 server.on_request(server, slot, &request);
+                later.release_worked(slot);
 
                 if (slot.state != .reading) {
                     return;
@@ -320,33 +324,89 @@ pub fn start_writing(server: *Engine, slot: *Slot, len: u32, keep_alive: bool, c
     flush(server, slot, .inline_first);
 }
 
-const FlushKind = enum { inline_first, from_event };
+pub const FlushKind = enum { inline_first, from_event };
+
+const Sent = enum { drained, blocked, closed };
 
 fn flush(server: *Engine, slot: *Slot, kind: FlushKind) void {
+    std.debug.assert(slot.state == .writing);
+    std.debug.assert(slot.write_pos <= slot.write_len);
+
+    var refills: u32 = 0;
+
+    // Bounded by `refills_per_turn`: a body from a file yields to the rest of the loop.
+    while (true) {
+        switch (send_queued(server, slot)) {
+            .closed => return,
+            .blocked => return want_writable(server, slot, kind),
+            .drained => {},
+        }
+
+        if (slot.file_left == 0) {
+            break;
+        }
+
+        if (refills == file_body.refills_per_turn) {
+            return want_writable(server, slot, kind);
+        }
+
+        if (!file_body.refill(server, slot)) {
+            return close_slot(server, slot);
+        }
+
+        refills += 1;
+    }
+
+    file_body.release(server, slot);
+    finish_writing(server, slot, kind);
+}
+
+/// Sends what the write buffer holds, until it is all gone or the socket takes no more.
+fn send_queued(server: *Engine, slot: *Slot) Sent {
     std.debug.assert(slot.state == .writing);
     std.debug.assert(slot.write_pos <= slot.write_len);
 
     while (slot.write_pos < slot.write_len) {
         const chunk = slot.write_buffer[slot.write_pos..slot.write_len];
         const sent = socket.send(slot.fd, chunk) catch |err| switch (err) {
-            error.WouldBlock => {
-                if (kind == .inline_first) {
-                    const index = server.slot_index(slot);
-                    const write_token = engine_module.token(index, slot.generation);
-                    server.loop.direct(slot.fd, write_token, .write) catch {
-                        server.counters.event_errors_total += 1;
-                        return close_slot(server, slot);
-                    };
-                }
-
-                return;
+            error.WouldBlock => return .blocked,
+            else => {
+                close_slot(server, slot);
+                return .closed;
             },
-            else => return close_slot(server, slot),
         };
 
         slot.write_pos += sent;
         server.counters.bytes_written_total += sent;
+        file_body.progressed(server, slot);
     }
+
+    return .drained;
+}
+
+/// The rest goes once the socket is writable: interest in that is asked for the first time
+/// a response cannot go out at once, and stays until it has.
+fn want_writable(server: *Engine, slot: *Slot, kind: FlushKind) void {
+    std.debug.assert(slot.state == .writing);
+    std.debug.assert(slot.write_pos <= slot.write_len);
+
+    if (kind == .from_event) {
+        return;
+    }
+
+    const index = server.slot_index(slot);
+    const write_token = engine_module.token(index, slot.generation);
+
+    server.loop.direct(slot.fd, write_token, .write) catch {
+        server.counters.event_errors_total += 1;
+        return close_slot(server, slot);
+    };
+}
+
+/// The response is all on the wire: the connection upgrades, closes, or reads the next one.
+pub fn finish_writing(server: *Engine, slot: *Slot, kind: FlushKind) void {
+    std.debug.assert(slot.write_pos == slot.write_len);
+    std.debug.assert(slot.file == null and slot.pieces == null);
 
     if (kind == .from_event) {
         const index = server.slot_index(slot);
@@ -402,6 +462,9 @@ pub fn close_slot(server: *Engine, slot: *Slot) void {
 
     clear_pending(server, slot);
     lending.give_all(server, slot);
+    file_body.release(server, slot);
+    later.release_worked(slot);
+    relay.release(server, slot);
 
     if (slot.stream_state != null) {
         server.stream_hooks.?.abort(server, slot);

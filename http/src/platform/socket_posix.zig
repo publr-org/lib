@@ -575,3 +575,51 @@ test "open_under reads a regular file and refuses symlinks, escapes, and directo
     defer close(dir_fd);
     try std.testing.expectEqual(FileRead.not_found, read_file(dir_fd, &read_buffer));
 }
+
+/// Bytes of an open regular file from `offset` into `buffer`, as many as one read gives: 0 at
+/// its end, null when the read fails. Never waits on anything but the disk.
+pub fn read_at(handle: std.Io.File.Handle, buffer: []u8, offset: u64) ?u32 {
+    std.debug.assert(handle >= 0);
+    std.debug.assert(buffer.len > 0 and buffer.len <= std.math.maxInt(u32));
+
+    while (true) {
+        const got = libc.pread(handle, buffer.ptr, buffer.len, @intCast(offset));
+
+        if (got >= 0) {
+            return @intCast(got);
+        }
+
+        if (libc.errno(got) != .INTR) {
+            return null;
+        }
+    }
+}
+
+/// Closes a file `read_at` reads from.
+pub fn close_file(handle: std.Io.File.Handle) void {
+    std.debug.assert(handle >= 0);
+
+    _ = libc.close(handle);
+}
+
+/// The size of the regular file `fd` is open on, as a handle `read_at` reads from; null for
+/// anything else, or when it cannot be told.
+pub fn regular_file(fd: Fd) ?RegularFile {
+    std.debug.assert(fd >= 0);
+
+    var stat: std.c.Stat = undefined;
+
+    if (std.c.fstat(fd, &stat) != 0 or !std.c.S.ISREG(stat.mode) or stat.size < 0) {
+        return null;
+    }
+
+    return .{
+        .handle = fd,
+        .size = @intCast(stat.size),
+    };
+}
+
+pub const RegularFile = struct {
+    handle: std.Io.File.Handle,
+    size: u64,
+};

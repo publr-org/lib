@@ -115,7 +115,7 @@ extern "kernel32" fn ReadFile(
     buffer: [*]u8,
     to_read: u32,
     read_len: *u32,
-    overlapped: ?*anyopaque,
+    overlapped: ?*Overlapped,
 ) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(handle: *anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn GetFileSizeEx(handle: *anyopaque, size: *i64) callconv(.winapi) i32;
@@ -468,3 +468,63 @@ fn set_no_delay(fd: Fd) error{Unexpected}!void {
         return error.Unexpected;
     }
 }
+
+/// Where a positioned `ReadFile` starts: the offset's two halves, the rest unused.
+const Overlapped = extern struct {
+    internal: usize = 0,
+    internal_high: usize = 0,
+    offset: u32,
+    offset_high: u32,
+    event: ?*anyopaque = null,
+};
+
+/// Bytes of an open regular file from `offset` into `buffer`, as many as one read gives: 0 at
+/// its end, null when the read fails. Never waits on anything but the disk.
+pub fn read_at(handle: std.Io.File.Handle, buffer: []u8, offset: u64) ?u32 {
+    std.debug.assert(buffer.len > 0 and buffer.len <= std.math.maxInt(u32));
+    std.debug.assert(@intFromPtr(handle) != 0);
+
+    var position: Overlapped = .{
+        .offset = @truncate(offset),
+        .offset_high = @truncate(offset >> 32),
+    };
+    var got: u32 = 0;
+    const wanted: u32 = @intCast(buffer.len);
+
+    if (ReadFile(handle, buffer.ptr, wanted, &got, &position) == 0) {
+        return null;
+    }
+
+    return got;
+}
+
+/// Closes a file `read_at` reads from.
+pub fn close_file(handle: std.Io.File.Handle) void {
+    std.debug.assert(@intFromPtr(handle) != 0);
+
+    _ = CloseHandle(handle);
+}
+
+/// The size of the file `fd` is open on, as a handle `read_at` reads from; null when it
+/// cannot be told. `open_under` opens files only.
+pub fn regular_file(fd: Fd) ?RegularFile {
+    std.debug.assert(fd != invalid);
+    std.debug.assert(fd != 0);
+
+    const handle: *anyopaque = @ptrFromInt(fd);
+    var size: i64 = 0;
+
+    if (GetFileSizeEx(handle, &size) == 0 or size < 0) {
+        return null;
+    }
+
+    return .{
+        .handle = handle,
+        .size = @intCast(size),
+    };
+}
+
+pub const RegularFile = struct {
+    handle: std.Io.File.Handle,
+    size: u64,
+};

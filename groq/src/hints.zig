@@ -292,8 +292,11 @@ fn hint_of(
     var other: Index = undefined;
 
     const field_first = left == .this_attribute and constant(context, binary.right, 0);
-    const field_second = binary.operator == .equal and right == .this_attribute and
-        constant(context, binary.left, 0);
+    const field_second = right == .this_attribute and constant(context, binary.left, 0);
+
+    if (binary.operator == .in_ and !field_first and field_second) {
+        return held_by(context, binary.left, right.this_attribute, element, depth);
+    }
 
     if (field_first) {
         attribute = left.this_attribute;
@@ -335,6 +338,34 @@ fn hint_of(
     return .{
         .attribute = attribute,
         .values = held.array,
+    };
+}
+
+/// `$id in category`: the attribute an array holding the one value, which is no array.
+fn held_by(
+    context: *Context,
+    other: Index,
+    attribute: []const u8,
+    element: *const Scope,
+    depth: u32,
+) evaluate_module.Error!?Hint {
+    std.debug.assert(other < context.query.nodes.len);
+    std.debug.assert(attribute.len > 0);
+
+    const held = try evaluate_module.evaluate(context, other, element, depth);
+
+    if (!scalar(held)) {
+        return null;
+    }
+
+    const one = try context.arena.alloc(Value, 1);
+
+    one[0] = held;
+
+    return .{
+        .attribute = attribute,
+        .values = one,
+        .operator = .holds,
     };
 }
 

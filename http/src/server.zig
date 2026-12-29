@@ -22,9 +22,16 @@
 //! }
 //! ```
 const std = @import("std");
+const builtin = @import("builtin");
 const engine_module = @import("engine.zig");
 const connection = @import("connection.zig");
 const lending = @import("lending.zig");
+const file_body = @import("file_body.zig");
+const later = @import("later.zig");
+const relay_module = @import("relay.zig");
+const watch_module = @import("watch.zig");
+/// A descriptor the loop can watch: a socket, or a pipe outside Windows.
+pub const Fd = @import("platform/socket.zig").Fd;
 const arena_trace = @import("arena_trace.zig");
 const router_module = @import("http/router.zig");
 const request_module = @import("http/request.zig");
@@ -132,6 +139,126 @@ pub fn Server(comptime extension_modules: anytype) type {
                 ctx.slot.whole_body = true;
 
                 return true;
+            }
+
+            /// Hands `work` to a thread of its own while the request waits: the handler
+            /// returns at once, its response dropped, and the loop answers everyone else.
+            /// Once the work is done the request is routed again, from its first byte, and
+            /// `worked` gives the work back; it is released after that answer, or when the
+            /// connection goes first. False where nothing can wait (an offline app, a
+            /// streamed body, a build without threads): do the work now instead. `Busy`
+            /// while `later.works_max` works are there already.
+            ///
+            /// ```zig
+            /// if (ctx.worked()) |work| return answer(res, Job.of(work));
+            /// if (try ctx.after(&job.work)) return;
+            /// job.work.run(&job.work);
+            /// ```
+            pub fn after(ctx: *Context, work: *later.Work) error{Busy}!bool {
+                if (builtin.single_threaded or builtin.os.tag == .wasi) {
+                    return false;
+                }
+
+                const slot = ctx.slot;
+
+                if (slot.state != .reading or slot.stream_opening) {
+                    return false;
+                }
+
+                try later.park(ctx.engine, slot, work, null);
+
+                return true;
+            }
+
+            /// Routes the request again in `ms`, with `work` at hand (`worked`), the loop
+            /// answering everyone else meanwhile; nothing of `work` runs. For an answer that is
+            /// only not ready yet (a copy a thread makes). False where nothing can wait, as
+            /// for `after`.
+            pub fn again_in(ctx: *Context, work: *later.Work, ms: u32) error{Busy}!bool {
+                std.debug.assert(ms > 0);
+
+                if (builtin.os.tag == .wasi) {
+                    return false;
+                }
+
+                const slot = ctx.slot;
+
+                if (slot.state != .reading or slot.stream_opening) {
+                    return false;
+                }
+
+                try later.park(ctx.engine, slot, work, ms);
+
+                return true;
+            }
+
+            /// Answers the request from another server on this machine, whose answer goes
+            /// back as it arrives: `origin.head` (the request's head as it goes on, asking
+            /// `Connection: close`), then the request's own body, go to `127.0.0.1` at
+            /// `origin.port`, and its answer comes back with only the hop-by-hop headers left
+            /// out, its body a head buffer at a time as the client takes it, never whole in
+            /// memory (`relay.zig`). The handler returns at once, its response dropped; the
+            /// loop answers everyone else meanwhile. False where there is no connection (an
+            /// app made by `offline`, a streamed body): answer some other way. `Busy` past
+            /// `file_bodies_max`, `TooLarge` for a head past a head buffer, `Unreachable`
+            /// when nothing takes connections on the port.
+            ///
+            /// ```zig
+            /// if (try ctx.relay(req, .{ .port = port, .head = head })) return;
+            /// ```
+            pub fn relay(
+                ctx: *Context,
+                req: *const router_module.Request,
+                origin: relay_module.Origin,
+            ) relay_module.Error!bool {
+                std.debug.assert(origin.head.len > 0);
+
+                const slot = ctx.slot;
+
+                if (builtin.os.tag == .wasi or slot.state != .reading or slot.stream_opening) {
+                    return false;
+                }
+
+                std.debug.assert(slot.fd != @import("platform/socket.zig").invalid);
+
+                const body_len: u32 = @intCast(req.body.len);
+                const consumed = req.inner.head_len + body_len;
+
+                try relay_module.start(ctx.engine, slot, origin, consumed, body_len);
+
+                return true;
+            }
+
+            /// Hands `work` to the loop with descriptors to read for it, `fds` (a process's
+            /// output pipes, say, made non-blocking): the handler returns at once, its response
+            /// dropped, and the loop calls `work.ready` whenever one can be read or has closed,
+            /// answering everyone else meanwhile (`watch.zig`). Once the work is done with
+            /// every descriptor the request is routed again, from its first byte, with the
+            /// work at hand (`worked`). False where nothing can wait or be watched (an offline
+            /// app, a streamed body, Windows): do the work another way. `Busy` while
+            /// `watch.watches_max` works are watched already.
+            pub fn watch(ctx: *Context, work: *later.Work, fds: []const Fd) error{Busy}!bool {
+                std.debug.assert(work.ready != null);
+
+                const slot = ctx.slot;
+
+                if (!watch_module.supported or slot.state != .reading or slot.stream_opening) {
+                    return false;
+                }
+
+                try watch_module.start(ctx.engine, slot, work, fds);
+
+                return true;
+            }
+
+            /// The work this request waited for, now done: it is routed again with it.
+            /// Null on its first run.
+            pub fn worked(ctx: *const Context) ?*later.Work {
+                const work = ctx.slot.worked orelse return null;
+
+                std.debug.assert(work.done.load(.acquire));
+
+                return work;
             }
         };
 
@@ -310,10 +437,13 @@ pub fn Server(comptime extension_modules: anytype) type {
 
             if (stream_of(app, req)) |stream| {
                 stream_whole(app, stream, req, &response, &ctx);
+                file_body.read_whole(&response, arena);
                 return response;
             }
 
             dispatch_into(app, req, &response, &ctx);
+
+            file_body.read_whole(&response, arena);
 
             return response;
         }
@@ -355,6 +485,7 @@ pub fn Server(comptime extension_modules: anytype) type {
 
             const state = open_stream(app, stream, req, response, ctx) orelse {
                 if (wants_whole_body(ctx.slot)) {
+                    response_module.drop_file(response);
                     response.* = response_module.init(ctx.arena);
                     dispatch_into(app, req, response, ctx);
                 }
@@ -466,6 +597,7 @@ pub fn Server(comptime extension_modules: anytype) type {
         }
 
         fn server_error(response: *Response, ctx: *Context) void {
+            response_module.drop_file(response);
             response.* = response_module.init(ctx.arena);
             response.text(.internal_server_error, "Internal Server Error") catch {
                 response.body = "";
@@ -622,9 +754,15 @@ pub fn Server(comptime extension_modules: anytype) type {
 
             var writer: std.Io.Writer = .fixed(slot.write_buffer);
             response_module.write_to(response, &writer, .{}) catch {
+                response_module.drop_file(response);
                 connection.respond_error(engine, slot, .internal_server_error);
                 return;
             };
+
+            if (!file_body.attach(engine, slot, response, false)) {
+                connection.respond_error(engine, slot, .service_unavailable);
+                return;
+            }
 
             connection.start_writing(engine, slot, @intCast(writer.buffered().len), keep_alive, consumed);
         }
@@ -734,26 +872,35 @@ pub fn Server(comptime extension_modules: anytype) type {
                 .engine = engine,
                 .slot = slot,
             };
+            const worn_out = slot.served >= engine_module.requests_per_connection_max;
 
+            // Known before the handler runs: an answer relayed from elsewhere is framed with it.
+            slot.keep_alive = request.keep_alive and engine.phase == .running and !worn_out;
             dispatch_into(app, &req, &response, &ctx);
 
             // An extension took over inside the handler and already queued its own
-            // response; the HTTP response object is abandoned.
+            // response, or the answer comes from another server or a thread; the HTTP
+            // response object is abandoned.
             if (slot.state != .reading) {
+                response_module.drop_file(&response);
                 return;
             }
 
-            const draining = engine.phase != .running;
-            const worn_out = slot.served >= engine_module.requests_per_connection_max;
-            response.keep_alive = request.keep_alive and !draining and !worn_out;
+            response.keep_alive = slot.keep_alive;
 
             var writer: std.Io.Writer = .fixed(slot.write_buffer);
             response_module.write_to(&response, &writer, .{
                 .head_only = request.method == .head,
             }) catch {
+                response_module.drop_file(&response);
                 connection.respond_error(engine, slot, .internal_server_error);
                 return;
             };
+
+            if (!file_body.attach(engine, slot, &response, request.method == .head)) {
+                connection.respond_error(engine, slot, .service_unavailable);
+                return;
+            }
 
             const consumed: u32 = request.head_len + @as(u32, @intCast(request.content_length));
             connection.start_writing(
@@ -794,11 +941,13 @@ pub fn Server(comptime extension_modules: anytype) type {
             router_module.dispatch(&app.routes, req, response, ctx) catch |err| {
                 // The error name stays server-side: internal names (OutOfMemory,
                 // app-specific errors) are reconnaissance material on the wire.
-                std.log.scoped(.publr_http).debug(
+                // It is always logged: a 500 the log does not name cannot be looked into.
+                std.log.scoped(.publr_http).warn(
                     "handler error: {s} {s} -> {t}",
                     .{ @tagName(req.inner.method), req.inner.path, err },
                 );
 
+                response_module.drop_file(response);
                 response.* = response_module.init(ctx.arena);
                 response.text(.internal_server_error, "Internal Server Error") catch {
                     response.body = "";

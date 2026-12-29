@@ -103,6 +103,16 @@ pub const parse = impl_request.parse;
 pub const Method = impl_request.Method;
 /// The response a handler fills: status, headers, body.
 pub const Response = impl_response.Response;
+/// A body sent from an open file, a piece at a time: what `Response.send_file` takes.
+pub const FileBody = impl_response.FileBody;
+/// A body made a piece at a time as it is sent: what `Response.send_pieces` takes.
+pub const PieceBody = impl_response.PieceBody;
+/// Work a handler hands to a thread of its own while its request waits (`Context.after`).
+pub const Work = @import("later.zig").Work;
+/// The other server a request is relayed to, and its head as it goes on (`Context.relay`).
+pub const Origin = @import("relay.zig").Origin;
+/// A descriptor the loop reads for a work (`Context.watch`): a process's output pipe, say.
+pub const Fd = impl_server.Fd;
 /// The statuses a response can carry.
 pub const Status = impl_status.Status;
 
@@ -160,6 +170,12 @@ pub const extensions = struct {
 
 test {
     _ = @import("server.zig");
+    _ = @import("file_body_tests.zig");
+    _ = @import("piece_body_tests.zig");
+    _ = @import("later_tests.zig");
+    _ = @import("relay.zig");
+    _ = @import("relay_tests.zig");
+    _ = @import("watch_tests.zig");
     _ = @import("extensions/events.zig");
     _ = @import("engine.zig");
     _ = @import("connection.zig");

@@ -5,6 +5,7 @@
 //! responses on the wire.
 const std = @import("std");
 const status_module = @import("status.zig");
+const socket = @import("../platform/socket.zig");
 const Status = status_module.Status;
 
 /// Most headers one response can carry (framing headers not included).
@@ -16,6 +17,36 @@ pub const header_value_len_max: u32 = 8 << 10;
 /// Largest settable body. The effective limit is usually the server's per-slot write
 /// buffer (`Options.response_bytes_max`), enforced at serialization time.
 pub const body_bytes_max: u32 = 64 << 20;
+
+/// A body sent from an open file, a piece at a time as the reader takes it: never held
+/// whole, so it may be far larger than a response buffer (`Response.send_file`).
+pub const FileBody = struct {
+    /// A regular file open for reading. The response owns it from `send_file` on, and the
+    /// server closes it once the body is sent, or the response or connection is dropped.
+    handle: std.Io.File.Handle,
+    /// Where in the file the body starts.
+    offset: u64 = 0,
+    /// How many bytes from there make the body: its `Content-Length`.
+    len: u64,
+};
+
+/// A body made a piece at a time as it is sent (`Response.send_pieces`): each piece is made
+/// into the connection's own buffer once the one before it has gone, so a body of any size,
+/// made from anything (a file opened as it is read, say), costs that buffer and whatever
+/// `context` keeps, never the whole body.
+pub const PieceBody = struct {
+    /// Whoever makes the pieces, handed back to `fill` and `release`. The response owns it
+    /// from `send_pieces` on: the server calls `release` once, whatever happens. It outlives
+    /// the request, so it is never in the request's arena.
+    context: *anyopaque,
+    /// How many bytes all the pieces make: its `Content-Length`.
+    len: u64,
+    /// The next bytes of the body into `buffer`: at least one, at most `buffer.len`, never
+    /// past `len`. Null when they cannot be made: the connection closes, cut short.
+    fill: *const fn (context: *anyopaque, buffer: []u8) ?u32,
+    /// The body has gone, or will not: what `context` holds may be given back.
+    release: *const fn (context: *anyopaque) void,
+};
 
 /// One response header, both halves borrowed from whoever set them.
 pub const Header = struct {
@@ -77,6 +108,10 @@ pub const Response = struct {
     /// set from here is moved up behind the head as it is written. Empty where there is no
     /// slot (an offline app): the body goes in the arena then.
     body_room: []u8 = &.{},
+    /// The body, sent from a file in place of `body` (`send_file`); null for none.
+    file: ?FileBody = null,
+    /// The body, made a piece at a time as it is sent (`send_pieces`); null for none.
+    pieces: ?PieceBody = null,
     /// Owned by the connection layer; handlers should not touch it.
     keep_alive: bool = true,
 
@@ -195,11 +230,76 @@ pub const Response = struct {
             return error.BodyTooLarge;
         }
 
+        drop_file(response);
         response.status = status;
         response.body = body;
         try response.set_header("Content-Type", content_type);
     }
+
+    /// Sets status, Content-Type, and a body read from an open file as it is sent: a large
+    /// file (a video, a photo) goes out a response buffer at a time, however slowly the
+    /// client reads, and never sits whole in memory. The response owns `body.handle` from
+    /// here on, whether this succeeds or not, and the server closes it. A HEAD request, a
+    /// 304 or a 204 sends no body and only closes it. On an app made by `offline`, `handle`
+    /// reads the file into the arena and returns it as `body`.
+    ///
+    /// ```zig
+    /// const file = try dir.openFile(io, "big.mp4", .{});
+    /// const size = (try file.stat(io)).size;
+    /// try res.send_file(.ok, "video/mp4", .{ .handle = file.handle, .len = size });
+    /// ```
+    pub fn send_file(
+        response: *Response,
+        status: Status,
+        content_type: []const u8,
+        body: FileBody,
+    ) Error!void {
+        std.debug.assert(body.offset <= std.math.maxInt(i64));
+
+        drop_file(response);
+        response.status = status;
+        response.body = "";
+        response.file = body;
+        try response.set_header("Content-Type", content_type);
+    }
+
+    /// Sets status, Content-Type, and a body made a piece at a time as it is sent: `fill`
+    /// makes each piece into the connection's buffer once the last has gone, so the body is
+    /// never whole in memory, whatever its length. The response owns `body.context` from here
+    /// on, whether this succeeds or not, and the server calls `release` once. A HEAD request,
+    /// a 304 or a 204 makes no piece and only releases it. On an app made by `offline`,
+    /// `handle` makes every piece into the arena and returns them as `body`.
+    pub fn send_pieces(
+        response: *Response,
+        status: Status,
+        content_type: []const u8,
+        body: PieceBody,
+    ) Error!void {
+        std.debug.assert(body.len <= std.math.maxInt(i64));
+
+        drop_file(response);
+        response.status = status;
+        response.body = "";
+        response.pieces = body;
+        try response.set_header("Content-Type", content_type);
+    }
 };
+
+/// Closes the file a response would have sent its body from, or releases what would have
+/// made its pieces: the response is dropped, its body replaced, or it sends none.
+pub fn drop_file(response: *Response) void {
+    std.debug.assert(response.headers_len <= headers_max);
+
+    if (response.file) |file| {
+        socket.close_file(file.handle);
+        response.file = null;
+    }
+
+    if (response.pieces) |pieces| {
+        response.pieces = null;
+        pieces.release(pieces.context);
+    }
+}
 
 /// What a response's head may take when its body was written in place (`body_room`).
 pub const head_room_bytes: u32 = 16 << 10;
@@ -234,6 +334,15 @@ pub fn write_to(
 
     std.debug.assert(response.headers_len <= headers_max);
     std.debug.assert(response.body.len <= body_bytes_max);
+
+    // A file body follows the head from the connection, a piece at a time.
+    if (response.file) |file| {
+        return write_head(response, writer, file.len);
+    }
+
+    if (response.pieces) |pieces| {
+        return write_head(response, writer, pieces.len);
+    }
 
     const in_place = response.body.len > 0 and within(writer.buffer, response.body);
 
@@ -276,7 +385,7 @@ fn bodiless(status: Status) bool {
 }
 
 /// The status line and every header, `Content-Length` for a body of `body_len`.
-fn write_head(response: *const Response, writer: *std.Io.Writer, body_len: usize) Response.Error!void {
+fn write_head(response: *const Response, writer: *std.Io.Writer, body_len: u64) Response.Error!void {
     const status = response.status;
 
     writer.print("HTTP/1.1 {d} {s}\r\n", .{ status.code(), status_module.reason(status) }) catch

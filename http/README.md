@@ -135,7 +135,8 @@ as a `Cookie` header full of cookies the app can expire; the connection closes a
 
 Serving files from your own app is one wildcard route calling `http.static.serve_file`
 — the same code the standalone binary is built from (see `src/static.zig` for the
-contract: safe path resolution, MIME by extension, files capped by the response size).
+contract: safe path resolution, MIME by extension, a file past the response size sent from
+disk a piece at a time).
 A browser form's body is read with `http.Form.parse(ctx.arena, req.body)` and then by
 name (`form.text("title")`); `http.Form.query_param` does the same for `req.query()`.
 
@@ -278,17 +279,30 @@ them, so they are worth knowing before you write one:
   message fragmentation and no permessage-deflate in v1.
 - A request (head + body) must fit `--request-bytes-max`; a response must fit
   `--response-bytes-max`. The limits are the contract: oversized traffic gets 431/413,
-  never a partial read. The one exception is a streamed route
+  never a partial read. One exception is a streamed route
   (`router.stream(.post, "/upload", &handlers)`): its body may be as large as the route
   says, and arrives at the handler a read buffer at a time (`open` with the head, then
   `write` per piece, then `finish` to answer, or `abort` when the connection goes),
   so an upload of any size costs one buffer. A stream's answer is written without
   middleware.
-- Single threaded and single process by design, permanently: no locks, no data races,
-  and the shared arena plus every state-machine assertion depend on it. One instance
-  is one core; everything in it — counters, WebSocket rooms, app state — is globally
-  true because nothing is sharded. Scaling past one core means running more instances
-  behind your own balancer and treating them as the separate servers they are.
+  The other is a body sent from a file (`res.send_file`), made a piece at a time
+  (`res.send_pieces`, a fill callback per piece: a file opened as it is read, say), or
+  relayed from another server on the machine (`ctx.relay(req, .{ .port, .head })`: its
+  answer passed on as it arrives, read from it only as fast as the client takes it): it
+  goes out a head buffer at a time, so a download of any size costs one buffer and one
+  open file or socket, and a slow reader, or a slow server behind, keeps no one else
+  waiting.
+- One event loop, like JavaScript's: the server stays single-threaded and single
+  process, with no locks and no data races, and the shared arena plus every
+  state-machine assertion depend on it. It never waits on a client or another server:
+  sockets, timers, a file sent from disk and a relayed answer all move as they are ready.
+  Heavy processor work it hands to a small pool of worker threads beside it
+  (`ctx.after(work)`: making a large image smaller, say), and never the database: a work
+  touches only what it holds, nothing the loop reads. Its request waits unread, and once
+  the work is done it is routed again (`ctx.worked()`), on the loop like any other.
+  Everything in an instance — counters, WebSocket rooms, app state — is globally true
+  because nothing is sharded. Scaling past one core means running more instances behind
+  your own balancer and treating them as the separate servers they are.
 - Server counters are always on: a struct of tallies on the engine, bumped with plain
   integer increments — too cheap to need an off switch, never on the wire unless a
   handler serves them.

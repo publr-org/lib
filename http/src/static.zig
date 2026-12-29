@@ -17,13 +17,13 @@
 //!     )) {
 //!         .served => {},
 //!         .not_found => try res.text(.not_found, "Not Found"),
-//!         .too_large => try res.text(.internal_server_error, "file exceeds response cap"),
 //!     }
 //! }
 //! ```
 //!
-//! Scope, deliberately: a file must fit the response cap (`--response-bytes-max`, the
-//! same contract every response lives under — no streaming), URL paths are taken
+//! A file that fits the response cap (`--response-bytes-max`) is read whole into the
+//! arena; a larger one, of any size, is sent from disk a piece at a time
+//! (`Response.send_file`), never held whole. URL paths are taken
 //! literally (no percent-decoding), and dot-segments never resolve — `..`, `.`, and
 //! dotfiles (`.git`, `.env`) all report `.not_found`. A path ending in `/` (and the
 //! root itself) serves that directory's `index.html`. Only regular files are served
@@ -54,21 +54,19 @@ const headers_reserved: u32 = 512;
 pub const Serve = enum {
     /// The response holds the file: status 200, Content-Type by extension,
     /// `X-Content-Type-Options: nosniff`, and — for SVG, which scripts in a
-    /// document context — `Content-Disposition: attachment`.
+    /// document context — `Content-Disposition: attachment`. The body is the file read
+    /// whole (`res.body`), or, past the cap, the file sent from disk (`res.file`).
     served,
     /// No regular file there — also the answer for traversal, dotfiles, a
     /// directory without `index.html`, or a final-component symlink. The
     /// response is untouched.
     not_found,
-    /// The file exists but would not fit under `bytes_max` once framed. The
-    /// response is untouched.
-    too_large,
 };
 
-/// Reads the file `url_path` names under `root` into the request arena and sets it as
-/// the response body with a Content-Type derived from the extension. `bytes_max` is
-/// the response cap (`ctx.options.response_bytes_max`); a file bigger than the
-/// cap minus header room reports `.too_large` rather than a doomed oversized response.
+/// Answers with the file `url_path` names under `root`, its Content-Type derived from the
+/// extension. `bytes_max` is the response cap (`ctx.options.response_bytes_max`): a file
+/// that fits it once framed is read into the request arena; a larger one is sent from disk
+/// a piece at a time (`Response.send_file`), whatever its size.
 ///
 /// Fails only as `Response.set_body`/`set_header` do, or with `error.OutOfMemory`
 /// when the arena cannot hold a buffer of `bytes_max` — both 500s from a handler.
@@ -86,24 +84,34 @@ pub fn serve_file(
     const rel = resolve(url_path, &path_buffer) orelse return .not_found;
 
     const fd = socket.open_under(root, rel) orelse return .not_found;
-    defer socket.close(fd);
+    var sent = false;
+    defer if (!sent) socket.close(fd);
 
     const cap = bytes_max - headers_reserved;
     const buffer = arena.alloc(u8, cap) catch return error.OutOfMemory;
 
     switch (socket.read_file(fd, buffer)) {
-        .len => |len| {
-            try res.set_body(.ok, content_type(rel), buffer[0..len]);
-            // SVG scripts in a document context; force a download so a stored
-            // file can never be an XSS primitive.
-            if (is_svg(rel)) {
-                try res.set_header("Content-Disposition", "attachment");
-            }
-            return .served;
-        },
+        .len => |len| try res.set_body(.ok, content_type(rel), buffer[0..len]),
         .not_found => return .not_found,
-        .too_large => return .too_large,
+        .too_large => {
+            const file = socket.regular_file(fd) orelse return .not_found;
+
+            // The response owns the file from here on, whether this succeeds or not.
+            sent = true;
+            try res.send_file(.ok, content_type(rel), .{
+                .handle = file.handle,
+                .len = file.size,
+            });
+        },
     }
+
+    // SVG scripts in a document context; force a download so a stored
+    // file can never be an XSS primitive.
+    if (is_svg(rel)) {
+        try res.set_header("Content-Disposition", "attachment");
+    }
+
+    return .served;
 }
 
 /// Maps `url_path` onto a `/`-separated, root-relative path, or null when the path is

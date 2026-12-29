@@ -7,7 +7,7 @@
 //! publr-http --root ./public
 //! ```
 //!
-//! Files must fit --response-bytes-max (raise it for large assets); directory paths
+//! A file past --response-bytes-max is sent from disk a piece at a time; directory paths
 //! serve their index.html; dotfiles and traversal never resolve (see static.zig).
 const std = @import("std");
 const http = @import("publr_http");
@@ -44,6 +44,5 @@ fn serve_static(req: *http.Request, res: *http.Response, ctx: *App.Context) !voi
     )) {
         .served => {},
         .not_found => try res.text(.not_found, "Not Found"),
-        .too_large => try res.text(.internal_server_error, "file exceeds --response-bytes-max"),
     }
 }

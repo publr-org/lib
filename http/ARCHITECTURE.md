@@ -66,12 +66,15 @@ flowchart TD
    connection waits unread until one is given back, oversized head → 431, oversized
    body → 413, full kernel buffers → TCP backpressure.
 
-3. **Single-threaded, single-process, permanently.** One server is one event loop on
-   one thread in one process: no locks, no data races, no sharded state, and the
-   state-machine assertions depend on it. Everything in the server — counters,
-   WebSocket groups, app state — is globally true because there is exactly one of it.
-   Scaling past one core means running more instances behind your own balancer, and
-   treating them as the separate servers they are.
+3. **One event loop, single-threaded, single-process.** One server is one event loop on
+   one thread in one process, like JavaScript's: no locks, no data races, no sharded
+   state, and the state-machine assertions depend on it. The loop never waits on a
+   client or another server; heavy processor work (making a large image smaller) it hands
+   to a small pool of worker threads (`later.zig`), never the database, and the request
+   waits unread until the work is done. Everything in the server — counters, WebSocket
+   groups, app state — is globally true because there is exactly one of it. Scaling past
+   one core means running more instances behind your own balancer, and treating them as
+   the separate servers they are.
 
 4. **The CLI is the standalone face, not a library feature.** Every example's main is
    a two-line mount of `cli.serve(App, init, ...)`, and your program mounts the same
@@ -176,6 +179,8 @@ runs unless called.
 | `server.zig` | Comptime layer: generates `Context`/`Router`, routes + serializes |
 | `engine.zig` | Engine: event loop, slot pool, accepts, timeouts, shutdown, extensions |
 | `connection.zig` | Per-connection machine: read → frame → hand off → flush → close |
+| `relay.zig` | An answer relayed from another server (`Context.relay`): its socket in the loop, its body passed on as the client takes it |
+| `later.zig` | Work handed to the worker threads while its request waits (`Context.after`) |
 | `http/router.zig` | Pattern matching, `:params`, middleware chain, 404 (generic over Context) |
 | `http/request.zig` | Parsing (pure); Content-Length framing only |
 | `http/response.zig` | Serialization; owns framing headers, validates handler input |
@@ -188,8 +193,8 @@ runs unless called.
 
 ## Deliberately absent
 
-TLS (terminate at a proxy), HTTP/2+, chunked transfer encoding, threads, worker
-processes (one instance is one core; run more instances behind your own balancer), a
-request queue, WebSocket fragmentation/compression, and any runtime plugin system —
-the extension set is comptime, tied together upfront. Windows support is dev-grade
-(poll backend); production targets are POSIX.
+TLS (terminate at a proxy), HTTP/2+, chunked transfer encoding, threads beyond the work
+pool, worker processes (one instance is one core; run more instances behind your own
+balancer), a request queue, WebSocket fragmentation/compression, and any runtime plugin
+system — the extension set is comptime, tied together upfront. Windows support is
+dev-grade (poll backend); production targets are POSIX.
