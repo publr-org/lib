@@ -289,3 +289,30 @@ test "a module importing a function the host does not give is refused at load, n
         problem.text(),
     );
 }
+
+test "a call from deeper in the stack than the first one runs" {
+    var fixture: Fixture = undefined;
+    try fixture.init(pages_max);
+    defer fixture.deinit();
+
+    // The stack's end is read once a thread, by its first call.
+    try std.testing.expectEqual(@as(u32, 3), try fixture.call("add", &.{ 1, 2 }));
+    try std.testing.expectEqual(@as(u32, 42), try deeper(&fixture, 48));
+}
+
+/// `add` called with `levels` times 64 KiB more of the native stack in use.
+fn deeper(fixture: *Fixture, levels: u32) wasm.Error!u32 {
+    var used: [64 << 10]u8 = undefined;
+
+    @memset(&used, @truncate(levels));
+    std.mem.doNotOptimizeAway(&used);
+
+    const answer = if (levels == 0)
+        try fixture.call("add", &.{ 40, 2 })
+    else
+        try deeper(fixture, levels - 1);
+
+    std.mem.doNotOptimizeAway(&used);
+
+    return answer;
+}

@@ -61,7 +61,7 @@ name, `section.write` appends one: what a host inspects before it runs anything.
 
 **Vendored, and the flags are part of the contract.** `vendor/wamr/` is WAMR 2.4.5,
 the files the interpreter needs, as released (Apache-2.0 WITH LLVM-exception,
-`vendor/wamr/LICENSE`), with two changes of ours, below. It is compiled with the fast interpreter only: no AOT, no JIT,
+`vendor/wamr/LICENSE`), with three changes of ours, below. It is compiled with the fast interpreter only: no AOT, no JIT,
 no WASI, no threads; reference types and bulk memory, which toolchains emit by default;
 instruction metering; software bounds checks. macOS and Linux, on aarch64 and x86_64.
 
@@ -84,6 +84,13 @@ written in full after that, so nothing reads the rest of the pool before allocat
 the clear is gone (marked `Publr:`), and a page of the pool is written only once WAMR uses
 it. `tests/root.zig` ("the pool is not cleared at init") fails without it; the other
 tests run on pools that are not zero.
+
+**The main thread's stack on Linux.** As released, `os_thread_get_stack_boundary`
+(`platform/common/posix/posix_thread.c`) keeps what `pthread_getattr_np` answers at a
+thread's first call. For the main thread musl answers what its stack has grown to so far,
+so a later call from deeper in the stack was refused as a "native stack overflow". The
+main thread's stack is taken from its limit instead (marked `Publr:`). `tests/root.zig`
+("a call from deeper in the stack than the first one runs") fails on Linux without it.
 
 **In the browser.** Built for `wasm32` (a host that is itself WebAssembly in a page), the
 same API runs each module on the browser's WebAssembly through the page's functions in

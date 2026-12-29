@@ -11,6 +11,11 @@
 #include "platform_api_vmcore.h"
 #include "platform_api_extension.h"
 
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
+
 #if defined(__APPLE__) || defined(__MACH__)
 #include <TargetConditionals.h>
 #endif
@@ -452,6 +457,23 @@ os_thread_get_stack_boundary()
         pthread_attr_getstack(&attr, (void **)&addr, &stack_size);
         pthread_attr_getguardsize(&attr, &guard_size);
         pthread_attr_destroy(&attr);
+        if (syscall(SYS_gettid) == getpid()) {
+            /* Publr: the main thread's stack grows as it is used, and musl answers only
+               what it has grown to. Kept as the boundary, that refused every deeper call
+               as a native stack overflow. Its real size is its limit, an eighth of a small
+               one left for the arguments and environment above it. */
+            struct rlimit limit;
+            size_t limit_size = max_stack_size;
+
+            if (getrlimit(RLIMIT_STACK, &limit) == 0
+                && limit.rlim_cur != RLIM_INFINITY)
+                limit_size = (size_t)(limit.rlim_cur - limit.rlim_cur / 8);
+            addr += stack_size;
+            stack_size =
+                limit_size < max_stack_size ? limit_size : max_stack_size;
+            stack_size &= ~((size_t)page_size - 1);
+            addr -= stack_size;
+        }
         if (stack_size > max_stack_size)
             addr = addr + stack_size - max_stack_size;
         addr += guard_size;
